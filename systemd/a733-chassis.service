@@ -1,0 +1,16 @@
+[Unit]
+Description=A733 chassis daemon
+After=local-fs.target
+
+[Service]
+WorkingDirectory=/root/src/chassisd
+Environment=HOME=/root
+ExecStartPre=/bin/bash -lc '[ -e /sys/kernel/a733_chassis_pwm/snapshot ] || modprobe a733_chassis_pwm'
+ExecStartPre=/bin/bash -lc '[ -e /sys/kernel/a733_chassis_counter/snapshot ] || modprobe a733_chassis_counter'
+ExecStart=/root/src/chassisd/chassisd --config /root/config/chassis.ini --socket /run/a733-chassis.sock
+ExecStopPost=/bin/bash -lc '/root/src/chassisd/chassisd --config /root/config/chassis.ini --stop-outputs || true'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

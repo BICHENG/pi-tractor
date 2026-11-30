@@ -1,0 +1,12 @@
+[Unit]
+Description=MediaMTX RTSP/WebRTC server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/a733-camera.env
+ExecStart=/usr/local/bin/mediamtx /etc/mediamtx.yml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

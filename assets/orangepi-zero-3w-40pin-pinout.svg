@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="840" viewBox="0 0 1480 840" role="img" aria-labelledby="title desc">
+  <title id="title">Orange Pi Zero 3W 40-pin header pinout</title>
+  <desc id="desc">Horizontal 2x20 male header pinout for Orange Pi Zero 3W. Colors mark electrical classes only, with the signal list below the header.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #18232e; }
+    .title { font-size: 25px; font-weight: 700; }
+    .note { font-size: 14px; fill: #566674; }
+    .board { fill: #eef4f8; stroke: #8ca2b4; stroke-width: 2; }
+    .base { fill: #202020; }
+    .pin { stroke: #222; stroke-width: 1.2; }
+    .no { font-size: 11px; fill: #fff; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+    .side { font-size: 13px; fill: #52606d; font-weight: 700; }
+    .v33 { fill: #b8d957; }
+    .v5 { fill: #e84b3c; }
+    .gnd { fill: #111; }
+    .gpio { fill: #3c7fd0; }
+    .i2c { fill: #0f6b4b; }
+    .legend { font-size: 13px; fill: #303b44; }
+    .table-title { font-size: 15px; font-weight: 700; }
+    .row { font-size: 12px; }
+    .num { font-weight: 700; }
+    .box { fill: #fff; stroke: #aab6c2; stroke-width: 1; }
+  </style>
+
+  <text x="42" y="42" class="title">Orange Pi Zero 3W 40-pin 原始定义</text>
+  <text x="42" y="68" class="note">横向视图：pin1 在左上，奇数在上排，偶数在下排。颜色只表示电气类别，不表示底盘用途。</text>
+  <text x="42" y="91" class="note">GND 黑色，3.3V 黄绿色，5V 红色，普通 GPIO 蓝色，pin27/28 深绿色。详细信号名见下方列表。</text>
+
+  <rect x="62" y="138" width="1356" height="178" rx="6" class="board"/>
+  <text x="82" y="168" class="side">奇数 pin</text>
+  <text x="82" y="296" class="side">偶数 pin</text>
+  <rect x="98" y="208" width="1284" height="50" rx="4" class="base"/>
+
+  <g transform="translate(120 188)">
+    <g transform="translate(0 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin v33"/><text x="0" y="0" class="no">1</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin v5"/><text x="0" y="56" class="no">2</text></g>
+    <g transform="translate(64 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">3</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin v5"/><text x="0" y="56" class="no">4</text></g>
+    <g transform="translate(128 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">5</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">6</text></g>
+    <g transform="translate(192 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">7</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">8</text></g>
+    <g transform="translate(256 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="0" class="no">9</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">10</text></g>
+    <g transform="translate(320 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">11</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">12</text></g>
+    <g transform="translate(384 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">13</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">14</text></g>
+    <g transform="translate(448 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">15</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">16</text></g>
+    <g transform="translate(512 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin v33"/><text x="0" y="0" class="no">17</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">18</text></g>
+    <g transform="translate(576 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">19</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">20</text></g>
+    <g transform="translate(640 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">21</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">22</text></g>
+    <g transform="translate(704 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">23</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">24</text></g>
+    <g transform="translate(768 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="0" class="no">25</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">26</text></g>
+    <g transform="translate(832 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin i2c"/><text x="0" y="0" class="no">27</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin i2c"/><text x="0" y="56" class="no">28</text></g>
+    <g transform="translate(896 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">29</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">30</text></g>
+    <g transform="translate(960 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">31</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">32</text></g>
+    <g transform="translate(1024 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">33</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">34</text></g>
+    <g transform="translate(1088 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">35</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">36</text></g>
+    <g transform="translate(1152 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="0" class="no">37</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">38</text></g>
+    <g transform="translate(1216 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="0" class="no">39</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gpio"/><text x="0" y="56" class="no">40</text></g>
+  </g>
+
+  <g transform="translate(42 360)">
+    <rect x="0" y="-14" width="22" height="16" rx="1.5" class="pin gnd"/><text x="32" y="0" class="legend">GND</text>
+    <rect x="92" y="-14" width="22" height="16" rx="1.5" class="pin v33"/><text x="124" y="0" class="legend">3.3V</text>
+    <rect x="190" y="-14" width="22" height="16" rx="1.5" class="pin v5"/><text x="222" y="0" class="legend">5V</text>
+    <rect x="280" y="-14" width="22" height="16" rx="1.5" class="pin gpio"/><text x="312" y="0" class="legend">GPIO / PWM / UART / SPI</text>
+    <rect x="520" y="-14" width="22" height="16" rx="1.5" class="pin i2c"/><text x="552" y="0" class="legend">pin27 / pin28</text>
+  </g>
+
+  <g transform="translate(62 405)">
+    <text x="0" y="0" class="table-title">pin 1-10</text>
+    <rect x="0" y="12" width="320" height="246" class="box"/>
+    <text x="14" y="38" class="row"><tspan class="num">1</tspan> 3.3V</text>
+    <text x="14" y="60" class="row"><tspan class="num">2</tspan> 5V</text>
+    <text x="14" y="82" class="row"><tspan class="num">3</tspan> PB3 / TWI0_SDA / line35</text>
+    <text x="14" y="104" class="row"><tspan class="num">4</tspan> 5V</text>
+    <text x="14" y="126" class="row"><tspan class="num">5</tspan> PB2 / TWI0_SCK / line34</text>
+    <text x="14" y="148" class="row"><tspan class="num">6</tspan> GND</text>
+    <text x="14" y="170" class="row"><tspan class="num">7</tspan> PB4 / PWM0_0 / line36</text>
+    <text x="14" y="192" class="row"><tspan class="num">8</tspan> PB9 / UART0_TX / line41</text>
+    <text x="14" y="214" class="row"><tspan class="num">9</tspan> GND</text>
+    <text x="14" y="236" class="row"><tspan class="num">10</tspan> PB10 / UART0_RX / line42</text>
+  </g>
+
+  <g transform="translate(405 405)">
+    <text x="0" y="0" class="table-title">pin 11-20</text>
+    <rect x="0" y="12" width="320" height="246" class="box"/>
+    <text x="14" y="38" class="row"><tspan class="num">11</tspan> PB0 / UART2_TX / line32</text>
+    <text x="14" y="60" class="row"><tspan class="num">12</tspan> PB5 / line37</text>
+    <text x="14" y="82" class="row"><tspan class="num">13</tspan> PB1 / UART2_RX / line33</text>
+    <text x="14" y="104" class="row"><tspan class="num">14</tspan> GND</text>
+    <text x="14" y="126" class="row"><tspan class="num">15</tspan> PE11 / line139</text>
+    <text x="14" y="148" class="row"><tspan class="num">16</tspan> PL2 / UART7_TX / chip1 line2</text>
+    <text x="14" y="170" class="row"><tspan class="num">17</tspan> 3.3V</text>
+    <text x="14" y="192" class="row"><tspan class="num">18</tspan> PL3 / UART7_RX / chip1 line3</text>
+    <text x="14" y="214" class="row"><tspan class="num">19</tspan> PE2 / TWI2_SDA / SPI3_MOSI / line130</text>
+    <text x="14" y="236" class="row"><tspan class="num">20</tspan> GND</text>
+  </g>
+
+  <g transform="translate(748 405)">
+    <text x="0" y="0" class="table-title">pin 21-30</text>
+    <rect x="0" y="12" width="320" height="246" class="box"/>
+    <text x="14" y="38" class="row"><tspan class="num">21</tspan> PE3 / TWI3_SCK / SPI3_MISO / line131</text>
+    <text x="14" y="60" class="row"><tspan class="num">22</tspan> PD0 / line96</text>
+    <text x="14" y="82" class="row"><tspan class="num">23</tspan> PE1 / UART6_RX / SPI3_CLK / line129</text>
+    <text x="14" y="104" class="row"><tspan class="num">24</tspan> PE0 / SPI3_CS0 / UART6_TX / line128</text>
+    <text x="14" y="126" class="row"><tspan class="num">25</tspan> GND</text>
+    <text x="14" y="148" class="row"><tspan class="num">26</tspan> PE4 / SPI3_CS1 / line132</text>
+    <text x="14" y="170" class="row"><tspan class="num">27</tspan> PL5 / gpiochip1 line5 / GPIO357</text>
+    <text x="14" y="192" class="row"><tspan class="num">28</tspan> PL4 / gpiochip1 line4</text>
+    <text x="14" y="214" class="row"><tspan class="num">29</tspan> PE12 / gpiochip0 line140</text>
+    <text x="14" y="236" class="row"><tspan class="num">30</tspan> GND</text>
+  </g>
+
+  <g transform="translate(1091 405)">
+    <text x="0" y="0" class="table-title">pin 31-40</text>
+    <rect x="0" y="12" width="320" height="246" class="box"/>
+    <text x="14" y="38" class="row"><tspan class="num">31</tspan> PE13 / gpiochip0 line141</text>
+    <text x="14" y="60" class="row"><tspan class="num">32</tspan> PD1 / PWM0_1 / line97</text>
+    <text x="14" y="82" class="row"><tspan class="num">33</tspan> PD3 / PWM0_3 / line99</text>
+    <text x="14" y="104" class="row"><tspan class="num">34</tspan> GND</text>
+    <text x="14" y="126" class="row"><tspan class="num">35</tspan> PB6 / PWM0_8 / line38</text>
+    <text x="14" y="148" class="row"><tspan class="num">36</tspan> PD2 / PWM0_2 / line98</text>
+    <text x="14" y="170" class="row"><tspan class="num">37</tspan> PD4 / PWM0_4 / line100</text>
+    <text x="14" y="192" class="row"><tspan class="num">38</tspan> PB8 / TWI1_SDA / line40</text>
+    <text x="14" y="214" class="row"><tspan class="num">39</tspan> GND</text>
+    <text x="14" y="236" class="row"><tspan class="num">40</tspan> PB7 / TWI1_SCL / PWM0_9 / line39</text>
+  </g>
+</svg>

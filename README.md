@@ -1,0 +1,120 @@
+# pi-tractor
+
+A733 真车原型的驾驶软件、板端部署和试车回放。
+
+把 `board_ip.example.py` 复制为 `board_ip.py`，在 `BOARDS` 中填写板子地址。`deploy` 会处理列表中的板子，其他命令默认使用第一台，也可用 `OPI_HOST` 临时指定。板子列表为空时，`deploy` 使用 `OPI_HOST`。SSH 默认使用 OpenSSH 的配置，也可在本机填写 `SSH_KEY` 或通过 `OPI_KEY` 指定密钥文件。
+
+## 快速开始
+
+板子刚上电或刚恢复网络时，先在仓库目录按这个顺序确认：
+
+```powershell
+python tools/opi.py deploy
+python tools/opi.py chassisd-stop
+python tools/opi.py chassisd-state
+python tools/opi.py chassis-ws-state
+python tools/opi.py camera-status
+```
+
+`deploy` 会先比较本机和板端文件哈希，只上传变了的文件，并只重装受影响的
+camera/chassis/ros 服务。需要指定某一项重装时加：
+
+```powershell
+python tools/opi.py deploy --install-camera
+python tools/opi.py deploy --install-chassis
+python tools/opi.py deploy --install-ros
+```
+
+部署按本机模板合并 `config/chassis.ini`，保留板端已有的同名标定值，再把合并结果同步到两边。
+底盘的内核参数和 PWM overlay 由板端安装脚本从 `/root/config/chassis.ini` 生成。
+如果 `deploy` 输出 `a733_chassis_pwm_overlay=needs_reboot`，先重启板子，再运行
+`python tools/opi.py deploy --install-chassis`。
+
+打开控制页面：
+
+```text
+http://<板子IP>:8766/
+```
+
+第一次驾驶前让车轮架空。页面连接成功后，打开控制开关，用 `W/A/S/D`
+驾驶，用急停停车。默认速度按钮是 `100/500/1000 cnt/s`。
+
+## 三份说明书
+
+| 说明书 | 内容 |
+|---|---|
+| [底盘使用说明](docs/chassis-subsystem.md) | WebUI、底盘服务、速度 `cnt/s`、ROS、配置和检查命令 |
+| [底盘接线和硬件检查](docs/chassis-hardware-gpio.md) | 舵机、电机驱动、编码器、PIN27、GPIO line 和 PWM channel |
+| [板端相机和视频](docs/vision-subsystem.md) | USB 相机、MediaMTX、WebRTC、RTSP 和 `/run/a733-camera` 帧文件 |
+
+## 常用地址
+
+```text
+WebUI:  http://<板子IP>:8766/
+WebRTC: http://<板子IP>:8889/camera/
+BEV:    http://<板子IP>:8889/bev/
+RTSP:   rtsp://<板子IP>:8554/camera
+WS:     ws://<板子IP>:8766/ws
+CV WS:  ws://<板子IP>:8767/ws
+```
+
+`BEV` 和 `CV WS` 由 `a733-cvpilot.service` 提供；状态检查见
+[板端相机和视频](docs/vision-subsystem.md)。
+
+## 常用命令
+
+```powershell
+python tools/opi.py deploy
+python tools/opi.py chassisd-state
+python tools/opi.py chassisd-stop
+python tools/opi.py chassis-ws-state
+python tools/opi.py camera-status
+```
+
+## 驾驶、回放与验收
+
+```text
+USB 相机 → 硬解 YV12 → cvpilot 当前帧 → WebSocket 底盘网关 → chassisd → 内核 PWM
+                              ├→ 最新预览 → MediaMTX / WebUI
+                              └→ 可选试车记录 → 桌面回放 → 同一个 cvpilot.step()
+```
+
+WebUI 和视觉通过网关交接控制权，命令行与 ROS 也通过 `chassisd` 写硬件。
+`chassisd` 同时负责超时停车和读取编码器。日常部署及开发统一从 `master` 进行。
+
+在板端给 `a733-cvpilot.service` 设置 `A733_RECORD_DIR`，指定有写权限、有足够空间的全新目录，可录一整次试车。正常停止服务后可把这次的目录拿到桌面回放。记录方式和指标口径见[板端相机和视频](docs/vision-subsystem.md#试车记录与离线回放)。
+
+```powershell
+python -m cvpilot.bev_segmentation --replay <试车记录目录>
+python tools/qualify_runs.py <基线CSV> <候选CSV>
+```
+
+正式验收前锁定相同的一批 100 个试验编号、方向和赛道条件，覆盖 CW、CCW、障碍和停车。每个编号按相同规则跑基线和候选，失败也记录。评分器要求候选至少 95 次无触碰合规完赛，障碍和停车项目要求停入指定区域。两组均达 95% 且候选成功率至少持平后，只比较双方均合规的配对试验。候选中位用时须在该配对集基线的 70% 以内。
+
+## 二开从这里开始
+
+先确认板端能跑：
+
+```powershell
+python tools/opi.py deploy
+python tools/opi.py chassisd-state
+python tools/opi.py camera-status
+```
+
+再按要改的对象看文件：
+
+| 要改的事 | 先看 |
+|---|---|
+| WebUI 按钮、显示、WASD、WebSocket payload | `webui/index.html` |
+| 浏览器命令、ini 白名单 | `tools/a733_chassis_ws.py` |
+| 底盘 socket 命令、速度控制、状态输出 | `chassisd/` |
+| 运行配置 | `config/chassis.ini` |
+| 运行记录和离线回放 | `cvpilot/session.py`、`cvpilot/bev_segmentation.py` |
+| 真车结果评分 | `tools/qualify_runs.py` |
+| ROS topic 适配 | `ros2/a733_chassis/a733_chassis_node.py` |
+| GPIO、PWM、encoder 内核模块 | `kernel/` |
+| 相机推流、WebRTC、RTSP、算法帧、BEV 推流 | `tools/a733_camera_stream.sh`、`tools/a733_bev_stream.sh`、`systemd/mediamtx.yml`、`cvpilot/` |
+
+改接线、GPIO、PWM、encoder，先看 [底盘接线和硬件检查](docs/chassis-hardware-gpio.md)。
+改驾驶、PID、ROS，先看 [底盘使用说明](docs/chassis-subsystem.md)。
+改相机、WebRTC、RTSP、算法帧，先看 [板端相机和视频](docs/vision-subsystem.md)。

@@ -1,0 +1,1054 @@
+{
+  "_ui": {
+    "chassis.websocket_url": {
+      "group": "驾驶",
+      "label": "底盘 WS",
+      "type": "text"
+    },
+    "chassis.max_target_cnt_s": {
+      "group": "驾驶",
+      "label": "最大 cnt/s",
+      "type": "number",
+      "min": 1,
+      "max": 100000,
+      "step": 10
+    },
+    "chassis.auto_speed_percent": {
+      "group": "驾驶",
+      "label": "自动速度 %",
+      "type": "number",
+      "min": -100,
+      "max": 100,
+      "step": 1
+    },
+    "emergency.brake_duration": {
+      "group": "驾驶",
+      "label": "制动 s",
+      "type": "number",
+      "min": 0,
+      "max": 5,
+      "step": 0.05
+    },
+    "emergency.pause_duration": {
+      "group": "驾驶",
+      "label": "暂停 s",
+      "type": "number",
+      "min": 0,
+      "max": 5,
+      "step": 0.05
+    },
+    "emergency.reverse_duration": {
+      "group": "驾驶",
+      "label": "后退 s",
+      "type": "number",
+      "min": 0,
+      "max": 10,
+      "step": 0.05
+    },
+    "emergency.reverse_speed": {
+      "group": "驾驶",
+      "label": "后退速度 %",
+      "type": "number",
+      "min": -100,
+      "max": 0,
+      "step": 1
+    },
+    "emergency.min_hits": {
+      "group": "驾驶",
+      "label": "风险帧数",
+      "type": "number",
+      "min": 1,
+      "max": 50,
+      "step": 1
+    },
+    "emergency.decel_reverse_enabled": {
+      "group": "驾驶",
+      "label": "减速区倒车",
+      "type": "boolean"
+    },
+    "emergency.beacon_bottom_reverse_enabled": {
+      "group": "驾驶",
+      "label": "底部信标倒车",
+      "type": "boolean"
+    },
+    "emergency.beacon_out_reverse_enabled": {
+      "group": "驾驶",
+      "label": "信标偏离倒车",
+      "type": "boolean"
+    },
+    "emergency.beacon_bottom_limit": {
+      "group": "驾驶",
+      "label": "底部避障起点",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "emergency.beacon_center_width": {
+      "group": "驾驶",
+      "label": "底部避障宽度",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.roi_side": {
+      "group": "车道",
+      "label": "CW ROI",
+      "type": "select",
+      "options": [
+        "LEFT",
+        "RIGHT"
+      ]
+    },
+    "profiles.cw.polarity": {
+      "group": "车道",
+      "label": "CW 极性",
+      "type": "number",
+      "min": -1,
+      "max": 1,
+      "step": 1
+    },
+    "profiles.cw.lane_gain": {
+      "group": "车道",
+      "label": "CW 车道权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.cw.lane_roi_w_ratio": {
+      "group": "车道",
+      "label": "CW 车道宽",
+      "type": "number",
+      "min": 0.01,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.lane_roi_h_ratio": {
+      "group": "车道",
+      "label": "CW 车道高",
+      "type": "number",
+      "min": 0.01,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.lane_density_high": {
+      "group": "车道",
+      "label": "CW 密度高阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.lane_density_low": {
+      "group": "车道",
+      "label": "CW 密度低阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.roi_side": {
+      "group": "车道",
+      "label": "CCW ROI",
+      "type": "select",
+      "options": [
+        "LEFT",
+        "RIGHT"
+      ]
+    },
+    "profiles.ccw.polarity": {
+      "group": "车道",
+      "label": "CCW 极性",
+      "type": "number",
+      "min": -1,
+      "max": 1,
+      "step": 1
+    },
+    "profiles.ccw.lane_gain": {
+      "group": "车道",
+      "label": "CCW 车道权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.ccw.lane_roi_w_ratio": {
+      "group": "车道",
+      "label": "CCW 车道宽",
+      "type": "number",
+      "min": 0.01,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.lane_roi_h_ratio": {
+      "group": "车道",
+      "label": "CCW 车道高",
+      "type": "number",
+      "min": 0.01,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.lane_density_high": {
+      "group": "车道",
+      "label": "CCW 密度高阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.lane_density_low": {
+      "group": "车道",
+      "label": "CCW 密度低阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.beacon_gain": {
+      "group": "信标",
+      "label": "CW 信标权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.cw.beacon_avoid_h_dist_thresh": {
+      "group": "信标",
+      "label": "CW 信标容许距离",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.decel_zone_y_start": {
+      "group": "信标",
+      "label": "CW 减速区上沿",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.decel_zone_y_end": {
+      "group": "信标",
+      "label": "CW 减速区下沿",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.decel_avoid_thresh": {
+      "group": "信标",
+      "label": "CW 避障阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.decel_warn_thresh": {
+      "group": "信标",
+      "label": "CW 减速阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.beacon_gain": {
+      "group": "信标",
+      "label": "CCW 信标权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.ccw.beacon_avoid_h_dist_thresh": {
+      "group": "信标",
+      "label": "CCW 信标容许距离",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.decel_zone_y_start": {
+      "group": "信标",
+      "label": "CCW 减速区上沿",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.decel_zone_y_end": {
+      "group": "信标",
+      "label": "CCW 减速区下沿",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.decel_avoid_thresh": {
+      "group": "信标",
+      "label": "CCW 避障阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.decel_warn_thresh": {
+      "group": "信标",
+      "label": "CCW 减速阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.target_x_near": {
+      "group": "曲线",
+      "label": "CW 红 near x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.target_x_far": {
+      "group": "曲线",
+      "label": "CW 红 far x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.target_gamma": {
+      "group": "曲线",
+      "label": "CW 红 gamma",
+      "type": "number",
+      "min": 0.05,
+      "max": 5,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.base_gain": {
+      "group": "曲线",
+      "label": "CW 红权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.cw.strategies.RED.gain_y_start": {
+      "group": "曲线",
+      "label": "CW 红增益开始 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.gain_y_end": {
+      "group": "曲线",
+      "label": "CW 红增益满值 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.RED.max_steer": {
+      "group": "曲线",
+      "label": "CW 红限幅",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.target_x_near": {
+      "group": "曲线",
+      "label": "CW 绿 near x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.target_x_far": {
+      "group": "曲线",
+      "label": "CW 绿 far x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.target_gamma": {
+      "group": "曲线",
+      "label": "CW 绿 gamma",
+      "type": "number",
+      "min": 0.05,
+      "max": 5,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.base_gain": {
+      "group": "曲线",
+      "label": "CW 绿权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.cw.strategies.GREEN.gain_y_start": {
+      "group": "曲线",
+      "label": "CW 绿增益开始 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.gain_y_end": {
+      "group": "曲线",
+      "label": "CW 绿增益满值 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.strategies.GREEN.max_steer": {
+      "group": "曲线",
+      "label": "CW 绿限幅",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.target_x_near": {
+      "group": "曲线",
+      "label": "CCW 红 near x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.target_x_far": {
+      "group": "曲线",
+      "label": "CCW 红 far x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.target_gamma": {
+      "group": "曲线",
+      "label": "CCW 红 gamma",
+      "type": "number",
+      "min": 0.05,
+      "max": 5,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.base_gain": {
+      "group": "曲线",
+      "label": "CCW 红权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.ccw.strategies.RED.gain_y_start": {
+      "group": "曲线",
+      "label": "CCW 红增益开始 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.gain_y_end": {
+      "group": "曲线",
+      "label": "CCW 红增益满值 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.RED.max_steer": {
+      "group": "曲线",
+      "label": "CCW 红限幅",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.target_x_near": {
+      "group": "曲线",
+      "label": "CCW 绿 near x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.target_x_far": {
+      "group": "曲线",
+      "label": "CCW 绿 far x",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.target_gamma": {
+      "group": "曲线",
+      "label": "CCW 绿 gamma",
+      "type": "number",
+      "min": 0.05,
+      "max": 5,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.base_gain": {
+      "group": "曲线",
+      "label": "CCW 绿权重",
+      "type": "number",
+      "min": 0,
+      "max": 20,
+      "step": 0.1
+    },
+    "profiles.ccw.strategies.GREEN.gain_y_start": {
+      "group": "曲线",
+      "label": "CCW 绿增益开始 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.gain_y_end": {
+      "group": "曲线",
+      "label": "CCW 绿增益满值 y",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.strategies.GREEN.max_steer": {
+      "group": "曲线",
+      "label": "CCW 绿限幅",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "beacon.min_area": {
+      "group": "识别",
+      "label": "最小面积",
+      "type": "number",
+      "min": 1,
+      "max": 100000,
+      "step": 10
+    },
+    "beacon.solidity_threshold": {
+      "group": "识别",
+      "label": "实心阈值",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "beacon.max_aspect_ratio": {
+      "group": "识别",
+      "label": "最大长宽比",
+      "type": "number",
+      "min": 0.1,
+      "max": 20,
+      "step": 0.1
+    },
+    "hsv.RED": {
+      "group": "识别",
+      "label": "红色 HSV",
+      "type": "json"
+    },
+    "hsv.GREEN": {
+      "group": "识别",
+      "label": "绿色 HSV",
+      "type": "json"
+    },
+    "profiles.cw.processor.normalized_frame_size": {
+      "group": "CW BEV",
+      "label": "输入尺寸",
+      "type": "json"
+    },
+    "profiles.ccw.processor.normalized_frame_size": {
+      "group": "CCW BEV",
+      "label": "输入尺寸",
+      "type": "json"
+    },
+    "profiles.cw.processor.bev_canvas_size": {
+      "group": "CW BEV",
+      "label": "BEV 尺寸",
+      "type": "json"
+    },
+    "profiles.ccw.processor.bev_canvas_size": {
+      "group": "CCW BEV",
+      "label": "BEV 尺寸",
+      "type": "json"
+    },
+    "profiles.cw.processor.bev_src_points": {
+      "group": "CW BEV",
+      "label": "BEV 输入四点",
+      "type": "json"
+    },
+    "profiles.ccw.processor.bev_src_points": {
+      "group": "CCW BEV",
+      "label": "BEV 输入四点",
+      "type": "json"
+    },
+    "profiles.cw.processor.bev_dst_points": {
+      "group": "CW BEV",
+      "label": "BEV 输出四点",
+      "type": "json"
+    },
+    "profiles.ccw.processor.bev_dst_points": {
+      "group": "CCW BEV",
+      "label": "BEV 输出四点",
+      "type": "json"
+    },
+    "profiles.cw.processor.far_mask_ratio": {
+      "group": "CW BEV",
+      "label": "远端遮罩",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.processor.far_mask_ratio": {
+      "group": "CCW BEV",
+      "label": "远端遮罩",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.processor.near_mask_ratio": {
+      "group": "CW BEV",
+      "label": "近端遮罩",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.ccw.processor.near_mask_ratio": {
+      "group": "CCW BEV",
+      "label": "近端遮罩",
+      "type": "number",
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    },
+    "profiles.cw.processor.border_thickness_px": {
+      "group": "CW BEV",
+      "label": "边框 px",
+      "type": "number",
+      "min": 0,
+      "max": 80,
+      "step": 1
+    },
+    "profiles.ccw.processor.border_thickness_px": {
+      "group": "CCW BEV",
+      "label": "边框 px",
+      "type": "number",
+      "min": 0,
+      "max": 80,
+      "step": 1
+    },
+    "profiles.cw.processor.natural_bev_top_pinch": {
+      "group": "CW BEV",
+      "label": "远处展开",
+      "type": "number",
+      "min": 0,
+      "max": 0.45,
+      "step": 0.01
+    },
+    "profiles.ccw.processor.natural_bev_top_pinch": {
+      "group": "CCW BEV",
+      "label": "远处展开",
+      "type": "number",
+      "min": 0,
+      "max": 0.45,
+      "step": 0.01
+    },
+    "profiles.cw.processor.color_dilate_kernel_size": {
+      "group": "CW BEV",
+      "label": "颜色膨胀",
+      "type": "json"
+    },
+    "profiles.ccw.processor.color_dilate_kernel_size": {
+      "group": "CCW BEV",
+      "label": "颜色膨胀",
+      "type": "json"
+    },
+    "profiles.cw.processor.luma_low_percentile": {
+      "group": "CW BEV",
+      "label": "亮度低分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.ccw.processor.luma_low_percentile": {
+      "group": "CCW BEV",
+      "label": "亮度低分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.cw.processor.luma_high_percentile": {
+      "group": "CW BEV",
+      "label": "亮度高分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.ccw.processor.luma_high_percentile": {
+      "group": "CCW BEV",
+      "label": "亮度高分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.cw.processor.sat_dilate_kernel_size": {
+      "group": "CW BEV",
+      "label": "饱和膨胀",
+      "type": "json"
+    },
+    "profiles.ccw.processor.sat_dilate_kernel_size": {
+      "group": "CCW BEV",
+      "label": "饱和膨胀",
+      "type": "json"
+    },
+    "profiles.cw.processor.sobel_spacing": {
+      "group": "CW BEV",
+      "label": "Sobel 间距",
+      "type": "number",
+      "min": 1,
+      "max": 20,
+      "step": 1
+    },
+    "profiles.ccw.processor.sobel_spacing": {
+      "group": "CCW BEV",
+      "label": "Sobel 间距",
+      "type": "number",
+      "min": 1,
+      "max": 20,
+      "step": 1
+    },
+    "profiles.cw.processor.sobel_mag_scale": {
+      "group": "CW BEV",
+      "label": "Sobel 缩放",
+      "type": "number",
+      "min": 0.1,
+      "max": 100,
+      "step": 0.1
+    },
+    "profiles.ccw.processor.sobel_mag_scale": {
+      "group": "CCW BEV",
+      "label": "Sobel 缩放",
+      "type": "number",
+      "min": 0.1,
+      "max": 100,
+      "step": 0.1
+    },
+    "profiles.cw.processor.edge_high_percentile": {
+      "group": "CW BEV",
+      "label": "边缘分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.ccw.processor.edge_high_percentile": {
+      "group": "CCW BEV",
+      "label": "边缘分位",
+      "type": "number",
+      "min": 0,
+      "max": 100,
+      "step": 0.5
+    },
+    "profiles.cw.processor.sobel_backend": {
+      "group": "CW BEV",
+      "label": "Sobel 后端",
+      "type": "select",
+      "options": [
+        "sep",
+        "sparse",
+        "filter2d"
+      ]
+    },
+    "profiles.ccw.processor.sobel_backend": {
+      "group": "CCW BEV",
+      "label": "Sobel 后端",
+      "type": "select",
+      "options": [
+        "sep",
+        "sparse",
+        "filter2d"
+      ]
+    }
+  },
+  "chassis": {
+    "websocket_url": "ws://127.0.0.1:8766/ws",
+    "max_target_cnt_s": 5000,
+    "auto_speed_percent": 100
+  },
+  "emergency": {
+    "brake_duration": 0.1,
+    "pause_duration": 0.2,
+    "reverse_duration": 0.4,
+    "reverse_speed": -100,
+    "min_hits": 3,
+    "decel_reverse_enabled": false,
+    "beacon_bottom_reverse_enabled": false,
+    "beacon_out_reverse_enabled": false,
+    "beacon_bottom_limit": 0.6,
+    "beacon_center_width": 0.6
+  },
+  "beacon": {
+    "min_area": 400,
+    "solidity_threshold": 0.3,
+    "max_aspect_ratio": 0.8
+  },
+  "hsv": {
+    "RED": [
+      [
+        [
+          0,
+          100,
+          60
+        ],
+        [
+          5,
+          255,
+          255
+        ]
+      ],
+      [
+        [
+          170,
+          100,
+          60
+        ],
+        [
+          180,
+          255,
+          255
+        ]
+      ]
+    ],
+    "GREEN": [
+      [
+        [
+          40,
+          100,
+          60
+        ],
+        [
+          75,
+          255,
+          255
+        ]
+      ]
+    ]
+  },
+  "profiles": {
+    "cw": {
+      "name": "CW",
+      "roi_side": "RIGHT",
+      "polarity": -1.0,
+      "beacon_gain": 2,
+      "lane_gain": 1.0,
+      "lane_roi_w_ratio": 0.2,
+      "lane_roi_h_ratio": 0.8,
+      "lane_density_high": 0.42,
+      "lane_density_low": 0.18,
+      "decel_zone_y_start": 0.3,
+      "decel_zone_y_end": 0.7,
+      "decel_avoid_thresh": 0.5,
+      "decel_warn_thresh": 0.5,
+      "beacon_avoid_h_dist_thresh": 0.3,
+      "strategies": {
+        "RED": {
+          "target_x_near": 0.1,
+          "target_x_far": 0.2,
+          "target_gamma": 0.5,
+          "base_gain": 2,
+          "gain_y_start": 0.4,
+          "gain_y_end": 1,
+          "max_steer": 1.0
+        },
+        "GREEN": {
+          "target_x_near": 0.9,
+          "target_x_far": 0.5,
+          "target_gamma": 0.1,
+          "base_gain": 4.0,
+          "gain_y_start": 0.0,
+          "gain_y_end": 0.0,
+          "max_steer": 1.0
+        }
+      },
+      "processor": {
+        "normalized_frame_size": [
+          320,
+          240
+        ],
+        "bev_canvas_size": [
+          512,
+          512
+        ],
+        "bev_src_points": [
+          [
+            0,
+            10
+          ],
+          [
+            0,
+            200
+          ],
+          [
+            280,
+            200
+          ],
+          [
+            280,
+            30
+          ]
+        ],
+        "bev_dst_points": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            511
+          ],
+          [
+            511,
+            511
+          ],
+          [
+            511,
+            0
+          ]
+        ],
+        "far_mask_ratio": 0.2,
+        "near_mask_ratio": 0.9,
+        "border_thickness_px": 15,
+        "natural_bev_top_pinch": 0.27,
+        "color_dilate_kernel_size": [
+          5,
+          1
+        ],
+        "luma_low_percentile": 0,
+        "luma_high_percentile": 100,
+        "sat_dilate_kernel_size": [
+          11,
+          1
+        ],
+        "sobel_spacing": 5,
+        "sobel_mag_scale": 4,
+        "edge_high_percentile": 80,
+        "sobel_backend": "sep"
+      }
+    },
+    "ccw": {
+      "name": "CCW",
+      "roi_side": "LEFT",
+      "polarity": 1.0,
+      "beacon_gain": 2.0,
+      "lane_gain": 1.0,
+      "lane_roi_w_ratio": 0.25,
+      "lane_roi_h_ratio": 0.8,
+      "lane_density_high": 0.5,
+      "lane_density_low": 0.15,
+      "decel_zone_y_start": 0.3,
+      "decel_zone_y_end": 0.5,
+      "decel_avoid_thresh": 0.6,
+      "decel_warn_thresh": 0.5,
+      "beacon_avoid_h_dist_thresh": 0.3,
+      "strategies": {
+        "RED": {
+          "target_x_near": 0.2,
+          "target_x_far": 0.25,
+          "target_gamma": 0.25,
+          "base_gain": 4.0,
+          "gain_y_start": 0.0,
+          "gain_y_end": 0.0,
+          "max_steer": 1.0
+        },
+        "GREEN": {
+          "target_x_near": 1.0,
+          "target_x_far": 0.8,
+          "target_gamma": 0.25,
+          "base_gain": 2.0,
+          "gain_y_start": 0.1,
+          "gain_y_end": 0.5,
+          "max_steer": 1.0
+        }
+      },
+      "processor": {
+        "normalized_frame_size": [
+          320,
+          240
+        ],
+        "bev_canvas_size": [
+          512,
+          512
+        ],
+        "bev_src_points": [
+          [
+            39,
+            20
+          ],
+          [
+            39,
+            200
+          ],
+          [
+            319,
+            200
+          ],
+          [
+            319,
+            0
+          ]
+        ],
+        "bev_dst_points": [
+          [
+            0,
+            0
+          ],
+          [
+            0,
+            511
+          ],
+          [
+            511,
+            511
+          ],
+          [
+            511,
+            0
+          ]
+        ],
+        "far_mask_ratio": 0.2,
+        "near_mask_ratio": 0.9,
+        "border_thickness_px": 15,
+        "natural_bev_top_pinch": 0,
+        "color_dilate_kernel_size": [
+          5,
+          1
+        ],
+        "luma_low_percentile": 0,
+        "luma_high_percentile": 100,
+        "sat_dilate_kernel_size": [
+          11,
+          1
+        ],
+        "sobel_spacing": 5,
+        "sobel_mag_scale": 4,
+        "edge_high_percentile": 80,
+        "sobel_backend": "sep"
+      }
+    }
+  }
+}

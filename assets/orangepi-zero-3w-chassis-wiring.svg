@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1480" height="620" viewBox="0 0 1480 620" role="img" aria-labelledby="title desc">
+  <title id="title">A733 chassis wiring on Orange Pi Zero 3W</title>
+  <desc id="desc">Horizontal wiring map showing only the pins used by this chassis project.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #18232e; }
+    .title { font-size: 25px; font-weight: 700; }
+    .note { font-size: 14px; fill: #566674; }
+    .board { fill: #eef4f8; stroke: #8ca2b4; stroke-width: 2; }
+    .base { fill: #202020; }
+    .pin { stroke: #222; stroke-width: 1.2; }
+    .no { font-size: 11px; fill: #fff; font-weight: 700; text-anchor: middle; dominant-baseline: middle; }
+    .label { font-size: 12px; text-anchor: middle; }
+    .used { fill: #3c7fd0; }
+    .unused { fill: #c7d0d8; }
+    .v33 { fill: #b8d957; }
+    .v5 { fill: #e84b3c; }
+    .en { fill: #0f6b4b; }
+    .gnd { fill: #111; }
+    .wire { fill: none; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+    .servo { stroke: #3c7fd0; }
+    .motor { stroke: #3c7fd0; }
+    .dir { stroke: #3c7fd0; }
+    .enc { stroke: #3c7fd0; }
+    .enwire { stroke: #0f6b4b; }
+    .ground { stroke: #111; }
+    .box { fill: #fff; stroke: #9aa8b2; stroke-width: 1.4; }
+    .role { font-size: 15px; font-weight: 700; }
+    .small { font-size: 13px; fill: #52606d; }
+  </style>
+
+  <text x="42" y="42" class="title">A733 底盘插接关系</text>
+  <text x="42" y="68" class="note">只画本项目用到的线。排针原始定义见上一张图，接线细节以本文接线表和 config/chassis.ini 为准。</text>
+
+  <rect x="102" y="165" width="1276" height="170" rx="6" class="board"/>
+  <rect x="150" y="225" width="1180" height="50" rx="4" class="base"/>
+
+  <g transform="translate(180 205)">
+    <g transform="translate(0 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin v33" opacity=".45"/><text x="0" y="0" class="no">1</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin v5" opacity=".45"/><text x="0" y="56" class="no">2</text></g>
+    <g transform="translate(61 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">3</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin v5" opacity=".45"/><text x="0" y="56" class="no">4</text></g>
+    <g transform="translate(122 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">5</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="56" class="no">6</text></g>
+    <g transform="translate(183 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">7</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">8</text></g>
+    <g transform="translate(244 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="0" class="no">9</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">10</text></g>
+    <g transform="translate(305 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">11</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">12</text></g>
+    <g transform="translate(366 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">13</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="56" class="no">14</text></g>
+    <g transform="translate(427 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">15</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">16</text></g>
+    <g transform="translate(488 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin v33" opacity=".45"/><text x="0" y="0" class="no">17</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">18</text></g>
+    <g transform="translate(549 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">19</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="56" class="no">20</text></g>
+    <g transform="translate(610 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">21</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">22</text></g>
+    <g transform="translate(671 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="0" class="no">23</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">24</text></g>
+    <g transform="translate(732 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="0" class="no">25</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">26</text></g>
+    <g transform="translate(793 0)"><rect id="pin27" x="-13" y="-13" width="26" height="26" rx="1.5" class="pin en"/><text x="0" y="0" class="no">27</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin en" opacity=".35"/><text x="0" y="56" class="no">28</text></g>
+    <g transform="translate(854 0)"><rect id="pin29" x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used"/><text x="0" y="0" class="no">29</text><rect id="pin30" x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">30</text></g>
+    <g transform="translate(915 0)"><rect id="pin31" x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used"/><text x="0" y="0" class="no">31</text><rect id="pin32" x="-13" y="43" width="26" height="26" rx="1.5" class="pin used"/><text x="0" y="56" class="no">32</text></g>
+    <g transform="translate(976 0)"><rect id="pin33" x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used"/><text x="0" y="0" class="no">33</text><rect id="pin34" x="-13" y="43" width="26" height="26" rx="1.5" class="pin gnd"/><text x="0" y="56" class="no">34</text></g>
+    <g transform="translate(1037 0)"><rect id="pin35" x="-13" y="-13" width="26" height="26" rx="1.5" class="pin used"/><text x="0" y="0" class="no">35</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin unused" opacity=".45"/><text x="0" y="56" class="no">36</text></g>
+    <g transform="translate(1098 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin unused" opacity=".45"/><text x="0" y="0" class="no">37</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">38</text></g>
+    <g transform="translate(1159 0)"><rect x="-13" y="-13" width="26" height="26" rx="1.5" class="pin gnd" opacity=".25"/><text x="0" y="0" class="no">39</text><rect x="-13" y="43" width="26" height="26" rx="1.5" class="pin used" opacity=".25"/><text x="0" y="56" class="no">40</text></g>
+  </g>
+
+  <g>
+    <rect x="150" y="420" width="210" height="70" rx="4" class="box"/>
+    <text x="172" y="450" class="role">舵机</text>
+    <text x="172" y="474" class="small">信号 -> pin32</text>
+    <path d="M1095 261 C980 345 520 350 360 446" class="wire servo"/>
+
+    <rect x="405" y="405" width="260" height="110" rx="4" class="box"/>
+    <text x="427" y="435" class="role">电机驱动</text>
+    <text x="427" y="459" class="small">PWM1 -> pin33</text>
+    <text x="427" y="482" class="small">PWM2 -> pin35</text>
+    <path d="M1156 205 C1020 330 800 345 665 466" class="wire motor"/>
+    <path d="M1217 205 C1060 355 820 365 665 492" class="wire motor"/>
+
+    <rect x="720" y="405" width="330" height="125" rx="4" class="box"/>
+    <text x="742" y="435" class="role">编码器</text>
+    <text x="742" y="459" class="small">A -> pin29，B -> pin31</text>
+    <text x="742" y="482" class="small">EN -> pin27</text>
+    <text x="742" y="505" class="small">GND -> pin30 或 pin34</text>
+    <path d="M1034 205 C990 310 930 345 890 405" class="wire enc"/>
+    <path d="M1095 205 C1060 315 980 350 930 405" class="wire enc"/>
+    <path d="M973 205 C940 315 880 350 845 405" class="wire enwire"/>
+    <path d="M1034 261 C1045 320 1010 365 985 405" class="wire ground"/>
+    <path d="M1156 261 C1140 335 1075 370 1015 405" class="wire ground"/>
+  </g>
+</svg>

@@ -1,0 +1,1146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A733 底盘</title>
+<style>
+:root{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#111827;background:#fff}
+*{box-sizing:border-box;border-radius:0}
+body{margin:0}
+main{max-width:1220px;margin:0 auto;padding:16px}
+header{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:12px}
+h1,h2,h3{margin:0}
+h1{font-size:22px}
+h2{font-size:18px;margin:0 0 8px}
+h3{font-size:15px;margin:0 0 8px}
+button,input,select,textarea{font:inherit}
+button{height:38px;border:1px solid #9ca3af;background:#fff;padding:0 12px;cursor:pointer}
+button.hot{background:#b91c1c;color:#fff;border-color:#b91c1c;font-weight:700}
+button.stop{background:#b91c1c;color:#fff;border-color:#b91c1c;font-weight:700}
+button.selected{background:#111827;color:#fff;border-color:#111827}
+button:disabled{opacity:.45;cursor:not-allowed}
+nav.tabs{display:flex;gap:8px;border-top:1px solid #d1d5db;border-bottom:1px solid #d1d5db;padding:8px 0;margin-bottom:12px}
+.view{display:none}
+.view.active{display:block}
+.debug-panel{display:none}
+.debug-panel.active{display:block}
+section{border-top:1px solid #d1d5db;padding:12px 0;margin:10px 0}
+section.hero{border-top:0;padding-top:0}
+.video-grid{order:1;display:grid;gap:8px;min-width:0}
+.video-panel{display:none}
+.video-panel.active{display:block}
+#video,.video-box iframe{display:block;width:100%;border:1px solid #d1d5db;background:#111827}
+#video{aspect-ratio:4/3}
+.video-box{position:relative;min-width:0}
+.video-box iframe{aspect-ratio:1/1}
+#cvOverlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.hero{display:grid;grid-template-columns:minmax(380px,2fr) minmax(360px,1fr);gap:12px}
+.panel,.stack{display:grid;gap:12px;align-content:start}
+.panel{order:2}
+.panel section:first-child{border-top:0;padding-top:0;margin-top:0}
+.status,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.pill{border:1px solid #d1d5db;padding:4px 10px;background:#f9fafb;color:#374151;font-size:13px}
+.pill.hot{border-color:#b91c1c;color:#b91c1c;background:#fff}
+.readout{display:grid;grid-template-columns:repeat(2,minmax(120px,1fr));gap:8px}
+.readout.tight{grid-template-columns:repeat(3,minmax(82px,1fr));gap:6px}
+.panel .readout{grid-template-columns:repeat(3,minmax(82px,1fr));gap:6px}
+.cell{border-bottom:1px solid #d1d5db;padding:6px 0}
+.cell span{display:block;font-size:12px;color:#6b7280}
+.cell strong{font-size:22px;font-variant-numeric:tabular-nums}
+.readout.tight .cell strong,.panel .cell strong{font-size:18px}
+.keys{display:grid;grid-template-columns:repeat(3,54px);gap:8px;justify-content:center;margin:8px 0}
+.key{--fill:0%;position:relative;overflow:hidden;height:44px;border:1px solid #9ca3af;display:grid;place-items:center;background:#fff;font-weight:700}
+.key::before{content:"";position:absolute;pointer-events:none;background:#111827}
+.key.up::before{left:0;right:0;bottom:0;height:var(--fill)}
+.key.down::before{left:0;right:0;top:0;height:var(--fill)}
+.key.left::before{top:0;bottom:0;right:0;width:var(--fill)}
+.key.right::before{top:0;bottom:0;left:0;width:var(--fill)}
+.key.pressed{border-color:#111827}
+.key span{position:relative;z-index:1;text-shadow:0 1px 0 #fff,0 -1px 0 #fff,1px 0 0 #fff,-1px 0 0 #fff}
+.line{display:grid;grid-template-columns:auto minmax(0,1fr) 92px;gap:8px;align-items:center}
+.form{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.form input{width:96px}
+.form .wide{width:128px}
+.name{color:#4b5563;font-size:13px}
+input{height:34px;border:1px solid #d1d5db;padding:0 8px}
+input[type=range]{width:100%;height:24px;padding:0}
+textarea{border:1px solid #d1d5db;padding:6px;min-width:260px;min-height:58px}
+select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
+.subtabs{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}
+.field-grid .form{display:grid;grid-template-columns:1fr;gap:4px;align-content:start}
+.field-grid input,.field-grid select,.field-grid textarea{width:100%;min-width:0}
+.field-grid textarea{min-height:64px}
+@media(min-width:1120px){.field-grid{grid-template-columns:repeat(5,1fr)}}
+.events{display:grid;gap:4px;font-size:13px;color:#374151}
+.event{border-bottom:1px solid #e5e7eb;padding:3px 0}
+pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-height:180px;overflow:auto;margin:0}
+@media(max-width:860px){.hero{grid-template-columns:1fr}.panel{order:1}.video-grid{order:2}header{align-items:flex-start;flex-direction:column}.readout{grid-template-columns:1fr 1fr}.line{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>A733 底盘</h1>
+  <div class="status">
+    <span id="link" class="pill">连接中</span>
+    <span id="modePill" class="pill">停止</span>
+    <span id="targetPill" class="pill">0/0 cnt/s</span>
+    <button id="stop" class="stop" onclick="stopNow()">急停</button>
+  </div>
+</header>
+
+<section id="controllerView">
+<section class="hero">
+  <div class="panel">
+    <section>
+      <h2>控制器</h2>
+      <div class="row">
+        <button id="stateOff" onclick="setControlState('off')">断开</button>
+        <button id="stateManual" onclick="setControlState('manual')">手动</button>
+        <button id="stateSemi" onclick="setControlState('semi')">半自动</button>
+        <button id="stateAuto" onclick="setControlState('auto')">自动</button>
+        <button id="profileCw" onclick="setPilotProfile('cw')">CW</button>
+        <button id="profileCcw" onclick="setPilotProfile('ccw')">CCW</button>
+        <span id="controlState" class="pill">未接管</span>
+      </div>
+      <div class="keys">
+        <span></span><div id="keyW" class="key up"><span>W</span></div><span></span>
+        <div id="keyA" class="key left"><span>A</span></div><div id="keyS" class="key down"><span>S</span></div><div id="keyD" class="key right"><span>D</span></div>
+      </div>
+      <div class="form">
+        <span class="name">模式</span><button id="modeToggle" onclick="toggleControlMode()">定速</button>
+        <span class="name">最大 cnt/s</span><input id="maxRate" type="number" value="1000" min="1" step="10">
+        <span class="name">最大 PWM</span><input id="maxPwm" type="number" value="255" min="1" max="255" step="1">
+      </div>
+      <div class="line">
+        <span class="name" id="driveSliderLabel">目标 cnt/s</span>
+        <input id="driveSlider" type="range" min="0" max="1000" value="500" step="10">
+        <strong id="driveSliderValue">500</strong>
+      </div>
+      <div class="readout focus">
+        <div class="cell"><span>cnt/s</span><strong id="rate_pair">0/0</strong></div>
+        <div class="cell"><span>实时 PWM</span><strong id="motor_pwm_main">0</strong></div>
+        <div class="cell"><span>转向</span><strong id="steering">0</strong></div>
+        <div class="cell"><span>计数</span><strong id="count_main">0</strong></div>
+      </div>
+    </section>
+    <div id="events" hidden></div>
+  </div>
+  <div class="video-grid">
+    <div class="row">
+      <button id="mediaTabCamera" class="selected" onclick="showMedia('camera')">相机</button>
+      <button id="mediaTabBev" onclick="showMedia('bev')">BEV</button>
+    </div>
+    <div id="cameraPanel" class="video-panel active">
+      <iframe id="video" allow="autoplay; fullscreen"></iframe>
+    </div>
+    <div id="bevPanel" class="video-panel">
+      <div class="row">
+        <button id="bevView_bev" class="selected" onclick="setBevView('bev')">BEV</button>
+        <button id="bevView_saturation" onclick="setBevView('saturation')">饱和</button>
+        <button id="bevView_sobel" onclick="setBevView('sobel')">Sobel</button>
+        <button id="bevView_mask" onclick="setBevView('mask')">道路遮罩</button>
+      </div>
+      <div class="video-box" id="bevBox">
+        <iframe id="bev" allow="autoplay; fullscreen"></iframe>
+        <canvas id="cvOverlay"></canvas>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="debuggerView" class="view active">
+<nav class="tabs">
+  <button id="debugTabDiagnostics" class="selected" onclick="showDebugPanel('diagnostics')">诊断</button>
+  <button id="debugTabDrive" onclick="showDebugPanel('drive')">驱动</button>
+  <button id="debugTabVision" onclick="showDebugPanel('vision')">视觉</button>
+  <button id="debugTabAdvanced" onclick="showDebugPanel('advanced')">高级</button>
+  <button id="debugTabLog" onclick="showDebugPanel('log')">日志</button>
+</nav>
+
+<section id="debugDiagnosticsPanel" class="debug-panel active">
+  <h2>诊断</h2>
+  <div class="readout tight">
+    <div class="cell"><span>输出 PWM</span><strong id="motor_pwm">0</strong></div>
+    <div class="cell"><span>舵机 us</span><strong id="servo_us">0</strong></div>
+    <div class="cell"><span>计数</span><strong id="count">0</strong></div>
+    <div class="cell"><span>PIN27</span><strong id="encoder_power_value">--</strong></div>
+    <div class="cell"><span>当前死区 PWM</span><strong id="drive_deadband_pwm">0</strong></div>
+    <div class="cell"><span>AUX 按钮</span><strong id="aux_button_value">--</strong></div>
+    <div class="cell"><span>AUX 事件</span><strong id="aux_button_event">--</strong></div>
+    <div class="cell"><span>AUX 序号</span><strong id="aux_button_seq">0</strong></div>
+    <div class="cell"><span>AUX 光感</span><strong id="aux_sensor_value">--</strong></div>
+    <div class="cell"><span>光感计数</span><strong id="aux_sensor_count">0</strong></div>
+    <div class="cell"><span>AUX 达标</span><strong id="aux_sensor_done_seq">0</strong></div>
+  </div>
+  <div class="form">
+    <span class="name">Beep ms</span><input id="beepMs" type="number" value="120" min="1" step="10">
+    <span class="name">Beep PWM</span><input id="beepPwm" type="number" value="1" min="1" max="255" step="1">
+    <button id="beepButton" onclick="beep()">Beep</button>
+  </div>
+</section>
+
+<section id="debugDrivePanel" class="debug-panel">
+  <h2>驱动</h2>
+  <div class="form">
+    <span class="name">前馈 PWM</span><input id="tuneFeedforward" type="number" min="0" max="255" step="1" placeholder="当前值">
+    <span class="name">Kp</span><input id="tuneKp" type="number" min="0" max="100" step="0.001" placeholder="当前值">
+    <span class="name">Ki</span><input id="tuneKi" type="number" min="0" max="100" step="0.001" placeholder="当前值">
+    <span class="name">Kd</span><input id="tuneKd" type="number" min="0" max="10" step="0.001" placeholder="0">
+    <span class="name">最大 PWM</span><input id="driveMaxPwm" type="number" min="1" max="255" step="1">
+    <span class="name">前进计数</span><input id="forwardCountSign" type="number" min="-1" max="1" step="2">
+    <span class="name">后退计数</span><input id="reverseCountSign" type="number" min="-1" max="1" step="2">
+    <button onclick="copyCurrentParams()">填入当前</button>
+    <button id="saveDriveParams" onclick="saveDriveParams()" disabled>保存参数</button>
+  </div>
+  <div class="readout params">
+    <div class="cell"><span>前馈 PWM</span><strong id="drive_feedforward_pwm">0</strong></div>
+    <div class="cell"><span>Kp</span><strong id="drive_kp">0</strong></div>
+    <div class="cell"><span>Ki</span><strong id="drive_ki">0</strong></div>
+    <div class="cell"><span>Kd</span><strong id="drive_kd">0</strong></div>
+    <div class="cell"><span>最大 PWM</span><strong id="drive_max_pwm">0</strong></div>
+    <div class="cell"><span>饱和</span><strong id="drive_saturated">0</strong></div>
+  </div>
+</section>
+
+<section id="debugDeadbandPanel" class="debug-panel">
+  <h2>死区扫描</h2>
+  <div class="form">
+    <span class="name">起点</span><input id="deadStart" type="number" value="1" min="0" max="255" step="1">
+    <span class="name">上限</span><input id="deadMax" type="number" value="80" min="1" max="255" step="1">
+    <span class="name">保持 ms</span><input id="deadHoldMs" type="number" value="120" min="40" max="600" step="10">
+    <span class="name">次数</span><input id="deadPasses" type="number" value="4" min="1" max="10" step="1">
+  </div>
+  <div class="row">
+    <button id="scanForward" onclick="deadbandScan(1)">前进死区</button>
+    <button id="scanReverse" onclick="deadbandScan(-1)">后退死区</button>
+    <button id="saveForwardDeadband" onclick="saveDeadband('forward')" disabled>保存前进死区</button>
+    <button id="saveReverseDeadband" onclick="saveDeadband('reverse')" disabled>保存后退死区</button>
+    <span id="deadbandResult" class="pill">未扫描</span>
+  </div>
+  <div class="form">
+    <span class="name">前进死区</span><input id="deadForwardCfg" type="number" min="0" max="255" step="1">
+    <span class="name">后退死区</span><input id="deadReverseCfg" type="number" min="0" max="255" step="1">
+    <button onclick="copyConfigInputs(cfgGroups.deadband)">读取当前</button>
+    <button onclick="saveInputs(cfgGroups.deadband)">保存死区</button>
+  </div>
+</section>
+
+<section id="debugVisionPanel" class="debug-panel">
+  <h2>视觉</h2>
+  <div class="row">
+    <button onclick="loadCameraControls()">读取相机参数</button>
+    <button onclick="resetCameraControls()">恢复相机默认</button>
+    <span id="cameraStatus" class="pill">相机参数未读取</span>
+  </div>
+  <div id="cameraControlPanels" class="vision-config"></div>
+  <div class="row">
+    <button onclick="loadCvConfig()">读取视觉配置</button>
+    <span id="cvConfigStatus" class="pill">视觉配置未读取</span>
+  </div>
+  <div id="cvConfigPanels" class="vision-config"></div>
+</section>
+
+<section id="debugSteeringPanel" class="debug-panel">
+  <h2>转向</h2>
+  <div class="form">
+    <span class="name">测试值</span><input id="steeringTest" type="number" value="0" min="-1" max="1" step="0.05">
+    <button onclick="testSteering()">应用转向</button>
+    <button onclick="send({steering:0})">回中</button>
+  </div>
+  <div class="form">
+    <span class="name">gamma</span><input id="steeringGamma" type="number" min="0.1" max="5" step="0.1">
+    <span class="name">方向反转</span><input id="steeringDirectionRevert" type="checkbox">
+    <span class="name">左限位</span><input id="steeringLeftLimit" type="number" min="0" max="1" step="0.01">
+    <span class="name">右限位</span><input id="steeringRightLimit" type="number" min="0" max="1" step="0.01">
+    <button onclick="copyConfigInputs(steeringInputs)">读取当前</button>
+    <button onclick="saveInputs(steeringInputs)">保存转向</button>
+  </div>
+</section>
+
+<section id="debugAdvancedPanel" class="debug-panel">
+  <h2>高级</h2>
+  <div class="row">
+    <span id="configStatus" class="pill">配置未读取</span>
+    <button onclick="copyConfigInputs(advancedInputs)">读取当前</button>
+    <button onclick="saveInputs(advancedInputs)">保存高级</button>
+  </div>
+  <div id="advancedConfigPanels"></div>
+</section>
+
+<section id="debugOdomPanel" class="debug-panel">
+  <h2>里程</h2>
+  <div class="form">
+    <span class="name">counts/mm</span><input id="countsPerMm" class="wide" type="number" min="0" max="100000" step="0.001">
+    <button onclick="copyConfigInputs(odomInputs)">读取当前</button>
+    <button onclick="saveInputs(odomInputs)">保存里程</button>
+    <button onclick="zeroOdom()">里程归零</button>
+  </div>
+</section>
+
+<section id="debugLogPanel" class="debug-panel">
+  <h2>日志</h2>
+  <pre id="log"></pre>
+</section>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let ws, cvWs, state = {}, cvState = null, cvBevView = "bev", reconnectTimer = 0, cvReconnectTimer = 0, scanActive = false, scanSerial = 0;
+let lastPilotSentAt = 0;
+let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
+let activeDebugPanel = "diagnostics", configEntries = [];
+let activeTestStop = null;
+const manualPriority = 100, testPriority = 200;
+const deadbandRateThreshold = 50;
+const lastDeadband = {};
+const keysDown = new Set(), pending = [];
+const cvPending = [];
+let cvConfig = {}, cvConfigUi = {};
+let cameraControls = [];
+const panelTabs = {};
+const cameraLabels = {
+  brightness:"亮度", contrast:"对比度", saturation:"饱和度", hue:"色相", gamma:"Gamma", gain:"增益",
+  sharpness:"锐度", backlight_compensation:"背光补偿", auto_exposure:"自动曝光",
+  exposure_time_absolute:"曝光时间", exposure_dynamic_framerate:"动态帧率",
+  white_balance_automatic:"自动白平衡", white_balance_temperature:"白平衡温度", power_line_frequency:"电源频率"
+};
+const stateKeys = [
+  "motor_pwm","target_encoder_rate","drive_feedforward_pwm","drive_kp","drive_ki","drive_kd",
+  "drive_deadband_pwm","drive_max_pwm","drive_saturated","count","encoder_power_value","steering","servo_us",
+  "aux_button_value","aux_button_event","aux_button_seq","aux_sensor_value","aux_sensor_count","aux_sensor_done_seq"
+];
+const driveInputs = [
+  ["tuneFeedforward","drive.pid","feedforward_pwm"],["tuneKp","drive.pid","kp"],["tuneKi","drive.pid","ki"],["tuneKd","drive.pid","kd"],
+  ["driveMaxPwm","drive.pid","max_pwm"],["forwardCountSign","drive.pid","forward_count_sign"],["reverseCountSign","drive.pid","reverse_count_sign"]
+];
+const steeringInputs = [
+  ["steeringGamma","pwm.steering","steering_gamma"],["steeringDirectionRevert","pwm.steering","steering_direction_revert"],
+  ["steeringLeftLimit","pwm.steering","steering_left_limit"],["steeringRightLimit","pwm.steering","steering_right_limit"]
+];
+const advancedInputs = [
+  ["serviceHz","service","hz"],["commandTimeoutMs","safety","command_timeout_ms"],
+  ["auxButtonPin","aux","button_pin"],["auxButtonLine","aux","button_line"],
+  ["auxSensorPin","aux","sensor_pin"],["auxSensorLine","aux","sensor_line"],
+  ["auxButtonDebounceMs","aux","button_debounce_ms"],["auxButtonLongMs","aux","button_long_ms"],
+  ["auxSensorDebounceMs","aux","sensor_debounce_ms"],["auxSensorTargetCount","aux","sensor_target_count"],
+  ["auxSensorStopDelayMs","aux","sensor_stop_delay_ms"]
+];
+const advancedGroups = {
+  服务:[
+    '<div class="form"><span class="name">服务 Hz</span><input id="serviceHz" type="number" min="1" max="200" step="1"></div>',
+    '<div class="form"><span class="name">超时 ms</span><input id="commandTimeoutMs" type="number" min="50" max="10000" step="50"></div>',
+  ],
+  AUX:[
+    '<div class="form"><span class="name">按钮 pin</span><input id="auxButtonPin" type="number" min="1" max="40" step="1"></div>',
+    '<div class="form"><span class="name">按钮 line</span><input id="auxButtonLine" type="number" min="0" max="511" step="1"></div>',
+    '<div class="form"><span class="name">光感 pin</span><input id="auxSensorPin" type="number" min="1" max="40" step="1"></div>',
+    '<div class="form"><span class="name">光感 line</span><input id="auxSensorLine" type="number" min="0" max="511" step="1"></div>',
+    '<div class="form"><span class="name">按钮防抖 ms</span><input id="auxButtonDebounceMs" type="number" min="1" max="499" step="10"></div>',
+    '<div class="form"><span class="name">长按 ms</span><input id="auxButtonLongMs" type="number" min="500" max="10000" step="10"></div>',
+    '<div class="form"><span class="name">光感防抖 ms</span><input id="auxSensorDebounceMs" type="number" min="1" max="10000" step="10"></div>',
+    '<div class="form"><span class="name">光感达标计数</span><input id="auxSensorTargetCount" type="number" min="1" max="100000" step="1"></div>',
+    '<div class="form"><span class="name">光感延迟停止 ms</span><input id="auxSensorStopDelayMs" type="number" min="0" max="30000" step="50"></div>',
+  ],
+};
+const odomInputs = [["countsPerMm","odometry","counts_per_mm"]];
+const cfgGroups = {drive:driveInputs,deadband:[["deadForwardCfg","drive.pid","forward_deadband_pwm"],["deadReverseCfg","drive.pid","reverse_deadband_pwm"]],steering:steeringInputs,advanced:advancedInputs,odom:odomInputs};
+function text(id,v){const el=$(id); if(el) el.textContent = v ?? "--"}
+function num(v,d=0){return Number(v||0).toFixed(d)}
+function clamp(v,min,max){return Math.max(min,Math.min(max,Number(v)||0))}
+function esc(v){return String(v).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]))}
+function jsArg(v){return esc(JSON.stringify(v))}
+function line(v){
+  const text = `${new Date().toLocaleTimeString()} ${v}`;
+  $("log").textContent = [text,...$("log").textContent.split("\n")].slice(0,12).join("\n");
+  $("events").innerHTML = $("log").textContent.split("\n").filter(Boolean).slice(0,3).map(row=>`<div class="event">${esc(row)}</div>`).join("");
+}
+function setLink(v,hot=false){$("link").textContent=v;$("link").className="pill"+(hot?" hot":"")}
+function wsUrl(){return `ws://${location.host}/ws`}
+function send(payload, then){
+  if(ws && ws.readyState===1){
+    pending.push(then || null);
+    ws.send(JSON.stringify(payload));
+    return true;
+  }
+  connect();
+  return false;
+}
+function request(payload){
+  return new Promise(resolve=>{
+    if(!send(payload, resolve)) resolve({status:"error",error:"ws_not_ready"});
+  });
+}
+function testControl(){
+  let sock, pending = [];
+  const ready = new Promise(resolve=>{
+    sock = new WebSocket(wsUrl());
+    sock.onopen = () => resolve("");
+    sock.onerror = () => resolve("ws_not_ready");
+    sock.onclose = () => { resolve("ws_closed"); while(pending.length) pending.shift()({status:"error",error:"ws_closed"}); };
+    sock.onmessage = ev => pending.shift()?.(JSON.parse(ev.data));
+  });
+  async function ask(payload){
+    const error = await ready;
+    if(error || sock.readyState !== 1) return {status:"error",error:error || "ws_closed"};
+    return new Promise(resolve=>{ pending.push(resolve); sock.send(JSON.stringify(payload)); });
+  }
+  return {ask, close(){try{sock.close()}catch(e){}}};
+}
+async function withTestControl(work){
+  const control = testControl();
+  try{
+    zeroKeys(false);
+    const claim = await control.ask({control_claim:testPriority});
+    if(claim.status !== "ok" || !Number(claim.control_owner)) return {status:"error",error:claim.error || "测试控制失败"};
+    activeTestStop = () => control.ask({stop:true});
+    return await work(control.ask);
+  }finally{
+    activeTestStop = null;
+    await control.ask({stop:true}).catch(()=>{});
+    control.close();
+  }
+}
+function sleep(ms){return new Promise(resolve=>setTimeout(resolve,ms))}
+function connect(){
+  if(ws && ws.readyState < 2) return;
+  clearTimeout(reconnectTimer);
+  setLink("连接中");
+  ws = new WebSocket(wsUrl());
+  ws.onopen = () => { setLink("底盘在线"); send({}); loadConfig(); loadCameraControls(); };
+  ws.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    render(data);
+    const then = pending.shift();
+    if(then) then(data);
+  };
+  ws.onclose = () => {
+    ws = null;
+    zeroKeys(false);
+    while(pending.length) pending.shift()?.({status:"error",error:"ws_closed"});
+    setLink("连接中");
+    reconnectTimer = setTimeout(connect,1000);
+  };
+  ws.onerror = () => setLink("不可达", true);
+}
+function cvUrl(){return `ws://${location.hostname || "127.0.0.1"}:8767/ws`}
+function connectCvOverlay(){
+  if(cvWs && cvWs.readyState < 2) return;
+  clearTimeout(cvReconnectTimer);
+  cvWs = new WebSocket(cvUrl());
+  cvWs.onopen = () => { lastPilotPayload = {}; loadCvConfig(); setBevView(cvBevView); };
+  cvWs.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    if(data.type === "config" || data.status === "error"){
+      cvPending.shift()?.(data);
+      return;
+    }
+    cvState = data;
+    if(data.bev_view) cvBevView = data.bev_view;
+    updateBevViewButtons();
+    updateProfileButtons();
+    drawCvOverlay();
+  };
+  cvWs.onclose = () => {
+    cvWs = null;
+    while(cvPending.length) cvPending.shift()({status:"error",error:"cv_ws_closed"});
+    cvReconnectTimer = setTimeout(connectCvOverlay,1000);
+  };
+  cvWs.onerror = () => {};
+}
+function sendCv(payload){
+  if(cvWs && cvWs.readyState === 1) cvWs.send(JSON.stringify(payload));
+}
+function updateBevViewButtons(){
+  ["bev","saturation","sobel","mask"].forEach(name=>{
+    const el = $("bevView_"+name);
+    if(el) el.className = cvBevView === name ? "selected" : "";
+  });
+}
+function setBevView(name){
+  if(!["bev","saturation","sobel","mask"].includes(name)) return;
+  cvBevView = name;
+  updateBevViewButtons();
+  sendCv({bev_view:name});
+}
+function updateProfileButtons(){
+  const profile = String(cvState?.profile || "").toLowerCase();
+  [["profileCw","cw"],["profileCcw","ccw"]].forEach(([id,name])=>{ const el=$(id); if(el) el.className = profile === name ? "selected" : ""; });
+}
+function setPilotProfile(name){
+  if(!["cw","ccw"].includes(name)) return;
+  sendCv({profile:name});
+}
+function cvRequest(payload){
+  return new Promise(resolve=>{
+    if(!cvWs || cvWs.readyState !== 1){
+      connectCvOverlay();
+      resolve({status:"error",error:"cv_ws_not_ready"});
+      return;
+    }
+    cvPending.push(resolve);
+    cvWs.send(JSON.stringify(payload));
+  });
+}
+function cvValue(path){
+  return path.split(".").reduce((node,key)=>node && node[key], cvConfig);
+}
+function cvInput(path, meta){
+  const value = cvValue(path);
+  const label = esc((meta.label || path).replace(/^(CW|CCW)\s+/, ""));
+  const base = `data-key="${esc(path)}" onchange="saveCvConfigField(this)"`;
+  if(meta.type === "select"){
+    const options = (meta.options || []).map(item=>`<option value="${esc(item)}"${item === value ? " selected" : ""}>${esc(item)}</option>`).join("");
+    return `<div class="form"><span class="name">${label}</span><select ${base}>${options}</select></div>`;
+  }
+  if(meta.type === "json"){
+    return `<div class="form"><span class="name">${label}</span><textarea ${base}>${esc(JSON.stringify(value))}</textarea></div>`;
+  }
+  if(meta.type === "boolean"){
+    return `<div class="form"><label><input type="checkbox" ${value ? "checked" : ""} ${base}> ${label}</label></div>`;
+  }
+  const attrs = ["min","max","step"].filter(k=>meta[k] !== undefined).map(k=>`${k}="${esc(meta[k])}"`).join(" ");
+  const type = meta.type === "number" ? "number" : "text";
+  return `<div class="form"><span class="name">${label}</span><input type="${type}" value="${esc(value ?? "")}" ${attrs} ${base}></div>`;
+}
+function renderTabbedFields(id, groups){
+  const names = Object.keys(groups);
+  const active = names.includes(panelTabs[id]) ? panelTabs[id] : names[0];
+  panelTabs[id] = active;
+  $(id).innerHTML = `<div class="subtabs">${names.map(name=>
+    `<button data-tab="${esc(name)}" class="${name === active ? "selected" : ""}" onclick="setFieldTab(${jsArg(id)},${jsArg(name)})">${esc(name)}</button>`
+  ).join("")}</div>${names.map(name=>
+    `<div class="field-grid" data-panel="${esc(name)}" style="display:${name === active ? "grid" : "none"}">${(groups[name] || []).join("")}</div>`
+  ).join("")}`;
+}
+function setFieldTab(id, name){
+  panelTabs[id] = name;
+  const root = $(id);
+  root.querySelectorAll("[data-tab]").forEach(el=>{el.className = el.dataset.tab === name ? "selected" : ""});
+  root.querySelectorAll("[data-panel]").forEach(el=>{el.style.display = el.dataset.panel === name ? "grid" : "none"});
+}
+function cvGroup(path, meta){
+  const group = meta.group || "视觉";
+  if(/^(CW|CCW)\s+/.test(group)) return group;
+  if(path.startsWith("profiles.cw.")) return `CW ${group}`;
+  if(path.startsWith("profiles.ccw.")) return `CCW ${group}`;
+  return group;
+}
+function renderCvConfig(){
+  const groups = {};
+  Object.entries(cvConfigUi).forEach(([path,meta])=>{
+    (groups[cvGroup(path, meta)] ||= []).push(cvInput(path, meta));
+  });
+  renderTabbedFields("cvConfigPanels", groups);
+  $("cvConfigStatus").textContent = Object.keys(cvConfigUi).length ? `视觉配置 ${Object.keys(cvConfigUi).length} 项` : "视觉配置未读取";
+}
+function cvFieldValue(el){
+  if(el.tagName === "TEXTAREA") return JSON.parse(el.value);
+  if(el.type === "checkbox") return el.checked;
+  if(el.type === "number") return Number(el.value);
+  return el.value;
+}
+async function saveCvConfigField(el){
+  let value;
+  try{
+    value = cvFieldValue(el);
+  }catch(e){
+    $("cvConfigStatus").textContent = "JSON 格式错误";
+    return;
+  }
+  $("cvConfigStatus").textContent = "应用中";
+  const reply = await cvRequest({config_save:{[el.dataset.key]:value}});
+  if(reply.status !== "ok"){
+    $("cvConfigStatus").textContent = reply.error || "保存失败";
+    return;
+  }
+  cvConfig = reply.config || {};
+  cvConfigUi = reply.ui || {};
+  renderCvConfig();
+  $("cvConfigStatus").textContent = `已应用 ${reply.changed || 0} 项`;
+}
+async function loadCvConfig(){
+  if(!$("cvConfigStatus")) return;
+  $("cvConfigStatus").textContent = "读取中";
+  const reply = await cvRequest({config_get:true});
+  if(reply.status !== "ok"){
+    $("cvConfigStatus").textContent = reply.error || "读取失败";
+    return;
+  }
+  cvConfig = reply.config || {};
+  cvConfigUi = reply.ui || {};
+  renderCvConfig();
+}
+function cameraInput(c){
+  const attrs = ["min","max","step"].filter(k=>c[k] !== undefined).map(k=>`${k}="${esc(c[k])}"`).join(" ");
+  const disabled = Number(c.inactive) ? " disabled" : "";
+  const label = cameraLabels[c.name] || c.name;
+  return `<div class="form"><span class="name">${esc(label)}</span><input type="number" value="${esc(c.value)}" ${attrs} data-key="${esc(c.name)}" onchange="saveCameraControl(this)"${disabled}></div>`;
+}
+function renderCameraControls(){
+  renderTabbedFields("cameraControlPanels", {相机:cameraControls.map(cameraInput)});
+  $("cameraStatus").textContent = cameraControls.length ? `相机参数 ${cameraControls.length} 项` : "相机参数未读取";
+}
+async function loadCameraControls(){
+  $("cameraStatus").textContent = "读取中";
+  const reply = await request({camera_get:true});
+  if(reply.status !== "ok"){
+    $("cameraStatus").textContent = reply.error || "读取失败";
+    return;
+  }
+  cameraControls = reply.camera_controls || [];
+  renderCameraControls();
+}
+async function saveCameraControl(el){
+  $("cameraStatus").textContent = "应用中";
+  const reply = await request({camera_save:{[el.dataset.key]:Number(el.value)}});
+  if(reply.status !== "ok"){
+    $("cameraStatus").textContent = reply.error || "保存失败";
+    return;
+  }
+  cameraControls = reply.camera_controls || cameraControls;
+  renderCameraControls();
+  $("cameraStatus").textContent = `已应用 ${cameraLabels[el.dataset.key] || el.dataset.key}`;
+}
+async function resetCameraControls(){
+  const values = {};
+  cameraControls.forEach(c=>{ if(!Number(c.inactive) && c.default !== undefined) values[c.name] = Number(c.default); });
+  if(!Object.keys(values).length){$("cameraStatus").textContent = "没有默认值"; return}
+  $("cameraStatus").textContent = "恢复中";
+  const reply = await request({camera_save:values});
+  if(reply.status !== "ok"){
+    $("cameraStatus").textContent = reply.error || "恢复失败";
+    return;
+  }
+  cameraControls = reply.camera_controls || cameraControls;
+  renderCameraControls();
+  $("cameraStatus").textContent = "已恢复默认";
+}
+function cvColor(name){
+  return ({GREEN:"#00ff00",RED:"#ff2b2b",NORMAL:"#00ff00",DECEL:"#ffff00",AVOID:"#ff2b2b"})[name] || "#9ca3af";
+}
+function cvText(name){
+  return ({NORMAL:"正常",DECEL:"减速",AVOID:"油门归零",BRAKING:"制动",PAUSED:"暂停",REVERSING:"后退",POST_REVERSE_PAUSE:"后退后暂停",auto:"自动",semi:"半自动"})[name] || name;
+}
+function drawCvOverlay(){
+  const canvas = $("cvOverlay"), box = $("bevBox"), d = cvState;
+  if(!canvas || !box) return;
+  const rect = box.getBoundingClientRect(), ratio = window.devicePixelRatio || 1;
+  if(canvas.width !== Math.round(rect.width * ratio) || canvas.height !== Math.round(rect.height * ratio)){
+    canvas.width = Math.round(rect.width * ratio);
+    canvas.height = Math.round(rect.height * ratio);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+  ctx.clearRect(0,0,rect.width,rect.height);
+  if(!d) return;
+  const fit = Math.min(rect.width / d.w, rect.height / d.h), ox = (rect.width - d.w * fit) / 2, oy = (rect.height - d.h * fit) / 2;
+  const p = (x,y)=>[ox + x * fit, oy + y * fit];
+  const boxRect = r => { const a=p(r[0],r[1]), b=p(r[0]+r[2],r[1]+r[3]); return [a[0],a[1],b[0]-a[0],b[1]-a[1]]; };
+  const line = (pts,color,w=1) => { if(pts.length<2)return; ctx.strokeStyle=color; ctx.lineWidth=w; ctx.beginPath(); pts.forEach((pt,i)=>{ const q=p(pt[0],pt[1]); i?ctx.lineTo(q[0],q[1]):ctx.moveTo(q[0],q[1]); }); ctx.stroke(); };
+  const text = (s,x,y,color="#fff") => {
+    ctx.font="12px system-ui";
+    const w=ctx.measureText(s).width;
+    x = Math.max(2, Math.min(rect.width - w - 2, x));
+    y = Math.max(14, Math.min(rect.height - 2, y));
+    ctx.fillStyle="rgba(0,0,0,.55)"; ctx.fillRect(x-2,y-12,w+4,15);
+    ctx.fillStyle=color; ctx.fillText(s,x,y);
+  };
+  const region = (item,color,label,fill=.08) => {
+    if(!item?.rect || item.rect[2] <= 0 || item.rect[3] <= 0) return null;
+    const r = boxRect(item.rect);
+    ctx.strokeStyle=color; ctx.lineWidth=1; ctx.strokeRect(...r);
+    ctx.globalAlpha=fill; ctx.fillStyle=color; ctx.fillRect(...r); ctx.globalAlpha=1;
+    text(label || item.label, r[0]+5, r[1]+15, color);
+    return r;
+  };
+  ctx.lineJoin = "round";
+  const regions = d.regions || {};
+  region(regions.far_mask, "#9ca3af", "远端遮罩", .10);
+  region(regions.near_mask, "#9ca3af", "近端遮罩", .10);
+  const border = Number(regions.border_mask?.px || 0);
+  if(border > 0){
+    const a=p(border,border), b=p(d.w-border,d.h-border);
+    ctx.strokeStyle="#9ca3af"; ctx.lineWidth=1; ctx.strokeRect(a[0],a[1],b[0]-a[0],b[1]-a[1]);
+    text("边框遮罩", a[0]+5, a[1]+15, "#d1d5db");
+  }
+  const dz = d.decel_zone, dr = boxRect(dz.rect), dzColor = cvColor(dz.state);
+  ctx.strokeStyle = dzColor; ctx.lineWidth = 2; ctx.strokeRect(...dr);
+  ctx.globalAlpha = 0.3; ctx.fillStyle = dzColor; ctx.fillRect(dr[0], dr[1] + dr[3] * (1 - dz.density), dr[2], dr[3] * dz.density); ctx.globalAlpha = 1;
+  text(`减速区 ${cvText(dz.state)} 密度:${Number(dz.density).toFixed(2)} 油门:${Number(dz.throttle_factor).toFixed(2)}`, dr[0]+5, dr[1]+15, dzColor);
+  region(regions.bottom_obstacle, "#00ffff", "底部避障区", .10);
+  if(regions.beacon_zone?.rect){
+    const r = boxRect(regions.beacon_zone.rect);
+    ctx.strokeStyle="#00ffff"; ctx.lineWidth=1; ctx.setLineDash([6,4]); ctx.strokeRect(...r); ctx.setLineDash([]);
+    text("信标判断区", r[0]+5, r[1]+32, "#00ffff");
+  }
+  const lr = boxRect(d.lane.rect);
+  ctx.strokeStyle = "#ffff00"; ctx.lineWidth = 1; ctx.strokeRect(...lr);
+  const laneLevel = Math.max(0, Math.min(1, Number(d.lane.level ?? d.lane.density) || 0));
+  ctx.fillStyle = "#00ff00"; ctx.fillRect(lr[0], lr[1] + lr[3] * (1 - laneLevel), lr[2], lr[3] * laneLevel);
+  text(`车道区 密度:${Number(d.lane.density).toFixed(2)} 低:${Number(d.lane.density_low).toFixed(2)} 高:${Number(d.lane.density_high).toFixed(2)}`, lr[0]+5, lr[1]+15, "#ffff00");
+  (d.curves || []).forEach(c => { line(c.points, cvColor(c.color), 1); if(c.points?.length) { const pt=c.points[Math.min(12,c.points.length-1)], q=p(pt[0],pt[1]); text(`${c.color==="RED"?"红":"绿"}目标曲线`, q[0]+4, q[1]+14, cvColor(c.color)); } });
+  (d.targets || []).forEach(t => {
+    const over = t.in_roi && t.h_dist > d.beacon_h_dist_thresh;
+    const r = boxRect(t.bbox), color = t.bottom_obstacle ? "#ff2b2b" : over ? "#00ffff" : cvColor(t.color);
+    const near = d.nearest && d.nearest[0] === t.center_x && d.nearest[1] === t.center_y;
+    ctx.strokeStyle = color; ctx.lineWidth = near ? 3 : 1; ctx.strokeRect(...r);
+    text(`信标框 转向:${Number(t.steer_force).toFixed(2)}${t.in_roi ? " 距离:"+Number(t.h_dist).toFixed(2) : ""}${t.bottom_obstacle ? " 底部避障" : ""}`, r[0], r[1]-5, color);
+    const b = p(t.target_x * d.w,t.center_y);
+    const band = Math.max(0, Number(d.beacon_h_dist_thresh || 0)) * d.w;
+    const by = t.center_y, bx = t.target_x * d.w;
+    line([[bx-band,by],[bx+band,by]], "#00ffff", 2);
+    text("信标容许距离", p(bx-band,by)[0], p(bx-band,by)[1]-6, "#00ffff");
+    line([[t.center_x,t.center_y],[t.target_x * d.w,t.center_y]], cvColor(t.color), 1);
+    ctx.fillStyle = cvColor(t.color); ctx.beginPath(); ctx.arc(b[0],b[1],4,0,Math.PI*2); ctx.fill();
+  });
+  const y = rect.height - 74, cx = rect.width / 2, bw = rect.width * 0.42, sig = d.signals || {};
+  ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillRect(0,y-10,rect.width,84);
+  [["信标",sig.beacon_val,"#00ffff"],["车道",sig.lane_val,"#ffff00"],["合成",sig.final_val,"#ff00ff"]].forEach((row,i)=>{
+    const yy = y + i * 20, v = Number(row[1] || 0);
+    ctx.strokeStyle = "#777"; ctx.beginPath(); ctx.moveTo(cx,yy); ctx.lineTo(cx,yy+14); ctx.stroke();
+    ctx.fillStyle = row[2]; ctx.fillRect(cx, yy+2, v * bw, 10);
+    text(`${row[0]} ${v.toFixed(2)}`, v >= 0 ? 6 : rect.width - 90, yy + 10, "#ddd");
+  });
+  if(d.drive_state !== "NORMAL"){ctx.strokeStyle="#ff2b2b";ctx.lineWidth=5;ctx.strokeRect(2,2,rect.width-4,rect.height-4);}
+  text(`[${d.profile}] ${cvText(d.pilot_mode || "semi")} ${cvText(d.drive_state)} 速度:${Number(d.speed).toFixed(0)} 转向:${Number(d.steer).toFixed(2)}`, 10, 20);
+}
+function showMedia(name){
+  if(!["camera","bev"].includes(name)) return;
+  [["Camera","camera"],["Bev","bev"]].forEach(([suffix,panel])=>{
+    $("mediaTab"+suffix).className = name === panel ? "selected" : "";
+    $(panel+"Panel").className = "video-panel" + (name === panel ? " active" : "");
+  });
+  if(name === "bev") drawCvOverlay();
+}
+function showDebugPanel(name){
+  if(!["diagnostics","drive","vision","advanced","log"].includes(name)) return;
+  activeDebugPanel = name;
+  [["Diagnostics","diagnostics"],["Drive","drive"],["Vision","vision"],["Advanced","advanced"],["Log","log"]].forEach(([suffix,panel])=>{
+    $("debugTab"+suffix).className = activeDebugPanel === panel ? "selected" : "";
+  });
+  const groups = {
+    diagnostics:["Diagnostics"],
+    drive:["Drive","Deadband","Steering"],
+    vision:["Vision"],
+    advanced:["Advanced","Odom"],
+    log:["Log"],
+  }[name];
+  ["Diagnostics","Drive","Deadband","Steering","Vision","Advanced","Odom","Log"].forEach(suffix=>{
+    $("debug"+suffix+"Panel").className = "debug-panel" + (groups.includes(suffix) ? " active" : "");
+  });
+}
+function updateControlUi(data={}){
+  const owner = Boolean(Number(data.control_owner || 0));
+  const locked = Boolean(Number(data.control_locked || 0)) && !owner;
+  const label = $("controlState");
+  if(label){
+    label.textContent = controlState === "manual" && owner ? "手动控制" : controlState === "semi" ? "半自动" : controlState === "auto" ? "自动" : locked ? "其它连接控制" : "未接管";
+    label.className = "pill" + (controlState !== "off" ? " hot" : "");
+  }
+  setControlButtons();
+}
+async function claimControl(){
+  const reply = await request({control_claim:manualPriority});
+  if(reply.status === "ok"){
+    controlState = "manual";
+    updateControlUi(reply);
+    line("控制已打开");
+    return true;
+  }
+  controlState = "off";
+  updateControlUi({control_owner:0, control_locked:1});
+  line(reply.error || "控制被占用");
+  return false;
+}
+async function releaseControl(){
+  zeroKeys(false);
+  await request({target_encoder_rate:0,steering:0});
+  lastPayload = {};
+  if(ws && ws.readyState === 1) ws.close();
+  line("控制已关闭");
+}
+function releasePilotSpeed(){
+  sendCv({manual_target_cnt_s:0});
+  lastPilotPayload = {};
+}
+function setControlButtons(){
+  ["Off","Manual","Semi","Auto"].forEach(name=>{
+    const state = name.toLowerCase();
+    const el = $("state"+name);
+    if(el) el.className = controlState === state ? "selected" : "";
+  });
+}
+async function setControlState(next){
+  if(next === controlState) return;
+  const previous = controlState;
+  zeroKeys(false);
+  if(previous === "semi" && next !== "semi") releasePilotSpeed();
+  if(previous === "manual" && next !== "manual") await releaseControl();
+  controlState = next;
+  if(next === "manual"){
+    if(!(await claimControl())){
+      controlState = "off";
+      updateControlUi({control_owner:0});
+    }
+    return;
+  }else{
+    if(controlMode !== "rate"){
+      controlMode = "rate";
+      updateDriveControl();
+    }
+    if(next !== "off") sendCv({pilot_mode:next === "auto" ? "auto" : "semi", manual_target_cnt_s:0});
+  }
+  lastPilotPayload = {};
+  updateControlUi({control_owner:0});
+}
+function ensureControl(){
+  if(controlState !== "manual"){
+    line("先打开控制");
+    return false;
+  }
+  return true;
+}
+function render(data){
+  if(data.status==="error"){setLink("命令失败", true);line(data.error||"error");return}
+  if(data.control_owner !== undefined) updateControlUi(data);
+  if(data.status==="ok" && data.mode === undefined && data.motor_pwm === undefined){setLink("底盘在线");return}
+  state = data; setLink("底盘在线");
+  stateKeys.forEach(k=>text(k, data[k]));
+  const measured = Number(data.measured_encoder_rate||0);
+  const target = Number(data.target_encoder_rate||0);
+  const pwm = Number(data.motor_pwm||0);
+  const activeOutput = Boolean(target || pwm || Number(data.motor_direction||0));
+  text("rate_pair", `${measured.toFixed(1)}/${target.toFixed(0)}`);
+  text("motor_pwm_main", pwm.toFixed(0));
+  text("steering", Number(data.steering||0).toFixed(2));
+  text("count_main", data.count ?? 0);
+  $("modePill").textContent = target ? "定速" : pwm ? "开环" : "停止";
+  $("targetPill").textContent = `${measured.toFixed(1)}/${target.toFixed(0)} cnt/s`;
+  $("stop").className = "stop" + (activeOutput ? " hot" : "");
+}
+function driveMax(){
+  return controlMode === "rate" ? Math.max(1, Math.round(Number($("maxRate").value)||1)) : Math.max(1, Math.round(clamp($("maxPwm").value,1,255)));
+}
+function updateDriveControl(){
+  const max = driveMax();
+  const slider = $("driveSlider");
+  slider.max = max;
+  slider.step = controlMode === "rate" ? 10 : 1;
+  if(Number(slider.value) > max) slider.value = max;
+  driveTarget = Math.round(clamp(slider.value,0,max));
+  $("modeToggle").textContent = controlMode === "rate" ? "定速" : "开环";
+  $("driveSliderLabel").textContent = controlMode === "rate" ? "目标 cnt/s" : "目标 PWM";
+  $("driveSliderValue").textContent = driveTarget;
+}
+function toggleControlMode(){
+  controlMode = controlMode === "rate" ? "raw" : "rate";
+  lastPayload = {};
+  zeroKeys(false);
+  if(controlState === "manual") sendNeutral();
+  updateDriveControl();
+  line(controlMode === "raw" ? "开环 PWM" : "定速 cnt/s");
+}
+function keyFill(key,dir,fill){
+  const el = $("key"+key);
+  el.style.setProperty("--fill", `${Math.round(clamp(fill,0,1)*100)}%`);
+  el.className = `key ${dir}` + (keysDown.has(key.toLowerCase()) ? " pressed" : "");
+}
+function renderKeys(){
+  keyFill("W","up", keysDown.has("w") ? 1 : 0);
+  keyFill("S","down", keysDown.has("s") ? 1 : 0);
+  keyFill("A","left", keysDown.has("a") ? 1 : 0);
+  keyFill("D","right", keysDown.has("d") ? 1 : 0);
+}
+function wantedPayload(){
+  if(controlState !== "manual") return {};
+  const steering = (keysDown.has("d") ? 1 : 0) + (keysDown.has("a") ? -1 : 0);
+  const keySign = (keysDown.has("w") ? 1 : 0) + (keysDown.has("s") ? -1 : 0);
+  const raw = controlMode === "raw" ? keySign * driveTarget : 0;
+  const rate = controlMode === "rate" ? keySign * driveTarget : 0;
+  const payload = {};
+  if(rate) payload.target_encoder_rate = rate;
+  if(raw) payload.motor_pwm = raw;
+  if(rate || raw || steering || lastPayload.steering) payload.steering = steering;
+  if(!rate && !raw && driveActive) payload.stop = true;
+  return payload;
+}
+function driveTick(){
+  renderKeys();
+  if(controlState === "semi" || controlState === "auto"){
+    const sign = (keysDown.has("w") ? 1 : 0) + (keysDown.has("s") ? -1 : 0);
+    const payload = {pilot_mode:controlState === "auto" ? "auto" : "semi", manual_target_cnt_s:controlState === "semi" ? sign * driveTarget : 0};
+    const next = JSON.stringify(payload);
+    const now = performance.now();
+    if(next !== JSON.stringify(lastPilotPayload) || (payload.manual_target_cnt_s && now - lastPilotSentAt >= 60)){
+      if(cvWs?.readyState === 1 && cvWs.bufferedAmount === 0){
+        sendCv(payload);
+        lastPilotPayload = payload;
+        lastPilotSentAt = now;
+      }
+    }
+    return false;
+  }
+  if(!ws || ws.readyState!==1 || scanActive || controlState !== "manual") return false;
+  const payload = wantedPayload();
+  const next = JSON.stringify(payload);
+  const prev = JSON.stringify(lastPayload);
+  const activeCommand = "motor_pwm" in payload || "target_encoder_rate" in payload || "steering" in payload;
+  if(next !== "{}" && (activeCommand || next !== prev)){
+    if(!payload.stop && pending.length) return true;
+    if("target_encoder_rate" in payload){
+      if(Number(lastPayload.target_encoder_rate||0) !== Number(payload.target_encoder_rate)) line(`目标 ${payload.target_encoder_rate} cnt/s`);
+      driveActive = true;
+    }
+    if("motor_pwm" in payload) driveActive = true;
+    send(payload);
+    if(payload.stop) driveActive = false;
+    lastPayload = payload;
+    return true;
+  }
+  return false;
+}
+function tick(){
+  if(!driveTick() && !scanActive && pending.length === 0) send({});
+}
+function paramInputsValid(){
+  return driveInputs.every(([id]) => $(id).type === "checkbox" || $(id).value !== "");
+}
+function refreshParamButtons(){
+  $("saveDriveParams").disabled = !paramInputsValid();
+}
+function copyCurrentParams(){
+  copyConfigInputs(driveInputs);
+  refreshParamButtons();
+  line("已填入当前参数");
+}
+async function saveDriveParams(){
+  if(!paramInputsValid()){line("驱动参数无效");return}
+  if(controlState === "manual") await sendNeutral();
+  await saveInputs(driveInputs);
+}
+function zeroKeys(shouldStop=true){
+  keysDown.clear();
+  lastPayload = {};
+  driveActive = false;
+  renderKeys();
+  if(shouldStop) sendNeutral();
+}
+function pageStop(){
+  zeroKeys(false);
+  if(controlState === "manual") stopNow();
+  else if(controlState === "semi") releasePilotSpeed();
+}
+async function sendNeutral(){
+  driveActive = false;
+  const reply = await request({stop:true});
+  if(reply.status==="ok") line("输出归零");
+  else line(reply.error||"归零失败");
+  lastPayload = {};
+  setTimeout(()=>send({}, data => { state = data; render(data); lastPayload = {}; }),120);
+}
+async function stopNow(){
+  scanSerial++;
+  scanActive = false;
+  toggleScan(false);
+  zeroKeys(false);
+  if(activeTestStop) activeTestStop();
+  await setControlState("manual");
+  sendNeutral();
+}
+function countDelta(before, after){
+  return Math.abs(Number(after.count||0) - Number(before.count||0));
+}
+function fieldDelta(before, after, key){
+  return Math.max(0, Number(after[key]||0) - Number(before[key]||0));
+}
+async function holdTestPwm(ask, pwm, holdMs, token){
+  const until = performance.now() + holdMs;
+  do{
+    if(token !== scanSerial) return null;
+    const reply = await ask({motor_pwm:pwm});
+    if(reply.status !== "ok" || !Number(reply.control_owner)){
+      return {status:"error",error:reply.error || "测试控制权已释放"};
+    }
+    const remaining = until - performance.now();
+    if(remaining > 0) await sleep(Math.min(20, remaining));
+  }while(performance.now() < until);
+  return token === scanSerial ? ask({}) : null;
+}
+async function deadbandScan(sign){
+  if(scanActive) return;
+  const reply = await withTestControl(async ask => {
+    scanActive = true;
+    toggleScan(true);
+    const token = ++scanSerial;
+    const max = clamp($("deadMax").value,1,255);
+    const passes = clamp($("deadPasses").value,1,10);
+    const holdMs = clamp($("deadHoldMs").value,40,600);
+    let start = clamp($("deadStart").value,0,max);
+    const hits = [];
+    try{
+      for(let pass=0; pass<passes && token===scanSerial; pass++){
+        let found = null;
+        for(let raw=start; raw<=max && token===scanSerial; raw++){
+          const before = await ask({stop:true});
+          if(before.status !== "ok") return before;
+          await sleep(80);
+          if(token !== scanSerial) break;
+          const started = performance.now();
+          const after = await holdTestPwm(ask, sign*raw, holdMs, token);
+          const elapsed = performance.now() - started;
+          await ask({stop:true});
+          if(!after) break;
+          if(after.status !== "ok") return after;
+          const delta = countDelta(before, after);
+          const invalid = fieldDelta(before, after, "invalid_transitions");
+          const rate = delta / Math.max(0.001, elapsed / 1000);
+          if(rate >= deadbandRateThreshold){
+            found = raw;
+            hits.push(raw);
+            line(`${sign>0?"前进":"后退"} 死区 pass=${pass+1} pwm=${raw} ${rate.toFixed(0)} cnt/s count=${delta} invalid=${invalid}`);
+            break;
+          }
+          await sleep(80);
+        }
+        if(found === null) break;
+        start = Math.max(0, found - 2);
+      }
+      const value = hits.length ? Math.round(hits.sort((a,b)=>a-b)[Math.floor(hits.length/2)]) : "--";
+      $("deadbandResult").textContent = `${sign>0?"前进":"后退"} 死区 ${value} · ≥${deadbandRateThreshold} cnt/s`;
+      if(value !== "--") setDeadbandCandidate(sign > 0 ? "forward" : "reverse", value);
+    }finally{
+      if(token===scanSerial){
+        scanActive = false;
+        toggleScan(false);
+      }
+    }
+    return {status:"ok"};
+  });
+  if(reply.status !== "ok") line(reply.error || "测试控制失败");
+}
+function setDeadbandCandidate(direction, value){
+  lastDeadband[direction] = value;
+  $("saveForwardDeadband").disabled = lastDeadband.forward === undefined;
+  $("saveReverseDeadband").disabled = lastDeadband.reverse === undefined;
+  line(`${direction === "forward" ? "前进" : "后退"}死区 ${value}`);
+}
+async function saveDeadband(direction){
+  const value = lastDeadband[direction];
+  if(value === undefined){line("先扫描死区");return}
+  const key = direction === "forward" ? "forward_deadband_pwm" : "reverse_deadband_pwm";
+  await saveConfig([{section:"drive.pid",key,value}]);
+}
+function toggleScan(disabled){
+  $("scanForward").disabled = disabled;
+  $("scanReverse").disabled = disabled;
+  $("beepButton").disabled = disabled;
+  $("saveForwardDeadband").disabled = disabled || lastDeadband.forward === undefined;
+  $("saveReverseDeadband").disabled = disabled || lastDeadband.reverse === undefined;
+}
+async function beep(){
+  const ms = Math.max(1, Math.round(Number($("beepMs").value)||0));
+  const pwm = Math.round(clamp($("beepPwm").value,1,255));
+  const reply = await withTestControl(async ask => {
+    const result = await ask({beep_ms:ms,beep_pwm:pwm});
+    if(result.status === "ok") await sleep(ms);
+    return result;
+  });
+  line(reply.status==="ok" ? `Beep ${ms} ms PWM ${pwm}` : (reply.error||"Beep 失败"));
+}
+async function zeroOdom(){
+  const reply = await withTestControl(ask => ask({zero_odom:true}));
+  line(reply.status==="ok" ? "里程已归零" : (reply.error||"里程归零失败"));
+}
+function testSteering(){
+  if(!ensureControl()) return;
+  send({steering:clamp($("steeringTest").value,-1,1)});
+}
+function applyText(value){
+  return ({
+    reload_chassisd:"热重载",
+    reload_kernel:"重载内核",
+    reboot:"重启板子",
+  })[value] || value || "--";
+}
+function configItem(section,key){return configEntries.find(item => item.section === section && item.key === key)}
+function inputValue(id){return $(id).type === "checkbox" ? $(id).checked : $(id).value}
+function setInputValue(id,value){$(id).type === "checkbox" ? $(id).checked = /^(1|true|yes|on)$/i.test(String(value)) : $(id).value = value}
+function copyConfigInputs(inputs){inputs.forEach(([id,section,key])=>{const item=configItem(section,key); if(item) setInputValue(id,item.value)});}
+function changesFromInputs(inputs){return inputs.map(([id,section,key])=>({section,key,value:inputValue(id)}))}
+function needsConfirm(changes){
+  return changes.some(change => {
+    const item = configItem(change.section, change.key);
+    return item && ["reload_kernel","reboot"].includes(item.apply);
+  });
+}
+function renderConfig(){
+  $("configStatus").textContent = configEntries.length ? `配置 ${configEntries.length} 项` : "配置未读取";
+  renderAdvancedConfig();
+}
+function renderAdvancedConfig(){
+  renderTabbedFields("advancedConfigPanels", advancedGroups);
+}
+async function saveConfig(changes){
+  if(needsConfirm(changes) && !confirm("这次保存会重载内核或要求重启，底盘服务会短暂断开。继续？")) return null;
+  const reply = await request({config_save:changes});
+  if(reply.status !== "ok"){line(reply.error || "保存失败"); return reply}
+  configEntries = reply.config || [];
+  renderConfig();
+  line(`已保存 ${reply.changed || changes.length} 项 · ${Array.isArray(reply.apply) ? reply.apply.map(applyText).join(" / ") : ""}${reply.message ? " · " + reply.message : ""}`);
+  copyConfigInputs(driveInputs.concat(cfgGroups.deadband, steeringInputs, advancedInputs, odomInputs));
+  refreshParamButtons();
+  return reply;
+}
+async function saveInputs(inputs){return saveConfig(changesFromInputs(inputs))}
+async function loadConfig(){
+  $("configStatus").textContent = "读取中";
+  const reply = await request({config_get:true});
+  if(reply.status !== "ok"){
+    $("configStatus").textContent = "读取失败";
+    line(reply.error || "ini 读取失败");
+    return;
+  }
+  configEntries = reply.config || [];
+  renderConfig();
+  copyConfigInputs(driveInputs.concat(cfgGroups.deadband, steeringInputs, advancedInputs, odomInputs));
+  refreshParamButtons();
+}
+function editing(ev){
+  const tag = ev.target && ev.target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable;
+}
+window.addEventListener("keydown", ev => {
+  const k = ev.key.toLowerCase();
+  if(ev.code === "Space"){ev.preventDefault();stopNow();return}
+  if(editing(ev)) return;
+  if("wasd".includes(k)){
+    ev.preventDefault();
+    keysDown.add(k);
+  }
+});
+window.addEventListener("keyup", ev => {
+  const k = ev.key.toLowerCase();
+  if(editing(ev)) return;
+  if("wasd".includes(k)){ev.preventDefault();keysDown.delete(k)}
+});
+window.addEventListener("blur", pageStop);
+window.addEventListener("resize", drawCvOverlay);
+document.addEventListener("visibilitychange", () => { if(document.hidden) pageStop(); });
+window.addEventListener("beforeunload",()=>{try{if(controlState==="manual"&&ws&&ws.readyState===1)ws.send(JSON.stringify({stop:true})); if(controlState==="semi") sendCv({manual_target_cnt_s:0})}catch(e){}});
+$("video").src = `http://${location.hostname}:8889/camera/`;
+$("bev").src = `http://${location.hostname}:8889/bev/`;
+updateDriveControl();
+renderAdvancedConfig();
+renderKeys();
+driveInputs.forEach(([id])=>$(id).addEventListener("input", refreshParamButtons));
+["driveSlider","maxRate","maxPwm"].forEach(id=>$(id).addEventListener("input", updateDriveControl));
+connect();
+connectCvOverlay();
+setInterval(tick,20);
+</script>
+</body>
+</html>

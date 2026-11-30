@@ -1,0 +1,14 @@
+[Unit]
+Description=A733 chassis WebUI and WebSocket server
+After=network-online.target a733-chassis.service
+Wants=network-online.target a733-chassis.service
+
+[Service]
+WorkingDirectory=/root
+Environment=HOME=/root
+ExecStart=/usr/bin/python3 /root/a733_chassis_ws.py --host 0.0.0.0 --port 8766 --socket /run/a733-chassis.sock --static /root/webui
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

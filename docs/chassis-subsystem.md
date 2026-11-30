@@ -1,0 +1,352 @@
+# A733 底盘使用说明
+
+这份说明帮助新用户把板端底盘服务跑起来，用 WebUI 驾驶小车，查看速度状态，并保存 PID 设置。GPIO、排针和 PWM channel 见 `docs/chassis-hardware-gpio.md`；相机和视觉服务见 `docs/vision-subsystem.md`。
+
+## 用途
+
+A733 底盘服务负责电机、转向、编码器计数和速度控制。用户平时通过 WebUI 操作；ROS 和命令行工具可作为可选控制方式。
+
+常用对象：
+
+| 对象 | 用途 |
+|---|---|
+| WebUI | 驾驶、急停、看视频和速度状态、保存 PID 设置 |
+| `chassisd` | 板端底盘服务，监听 `/run/a733-chassis.sock` |
+| WebSocket 服务 | 把浏览器命令转给 `chassisd` |
+| ROS adapter | 把 ROS topic 转给 `chassisd` |
+
+## 命令到输出
+
+底盘只有一个硬件写入口：`chassisd`。WebUI、WebSocket 和 ROS 都只发命令给 `chassisd`；电机 PWM、舵机和编码器 sysfs 由 `chassisd` 和内核模块处理。
+
+| 外部对象 | 外部范围 | 处理位置 | 最后写入 |
+|---|---:|---|---|
+| `target_encoder_rate` | signed `cnt/s` | `chassisd` 速度控制 | 内核 `motor_pwm -255..255` |
+| `motor_pwm` | `-255..255` | `chassisd` 直接限幅 | 内核 `motor_pwm -255..255` |
+| `steering` | `-1.0..1.0` | `chassisd` 应用 gamma 和方向设置 | 内核 `steer -255..255` |
+| 舵机机械限制 | `0.0..1.0` | 安装脚本写成内核模块参数 | 内核 PWM 模块 |
+| 编码器速度 | `cnt/s` | `chassisd` 按服务周期计数差计算 | 页面、ROS 状态和速度控制 |
+
+`target_encoder_rate` 是速度驾驶用的对象。控制器只看 `target_cnt_s - measured_cnt_s`，轮径、轮距和米每秒换算留给 ROS 和运动测量层。
+
+`steering` 对外始终是 `-1.0..1.0`。`chassisd` 负责 `steering_gamma` 和 `steering_direction_revert`；内核负责 `steering_left_limit/right_limit`。页面不需要知道舵机只允许走到多少机械行程。
+
+同一条 WebSocket 消息携带转向和速度时，网关发送一条 `drive` 命令。底盘一起校验两轴，再执行并返回一次状态。`target_encoder_rate` 和 `motor_pwm` 分别用于闭环与开环，两者互斥。
+
+## WebSocket 控制权
+
+WebSocket 连接建立后只查状态和配置，不会自动控制底盘。客户端需要控制底盘时必须声明优先级。页面打开手动控制时发送：
+
+```json
+{"control_claim":100}
+```
+
+`control_claim` 的值就是优先级，必须单独发送。运动命令里不能放 `control_claim` 或 `priority`。
+
+常用优先级：
+
+| 客户端 | 建议 |
+|---|---:|
+| 视觉 pilot | `0` |
+| WebUI 手动遥控 | `100` |
+| WebUI 测试动作：Beep、死区扫描、里程归零 | 临时连接声明 `200`，完成后断开 |
+| 临时人工调试脚本 | 可声明 `1000` |
+
+关闭本页控制只会放开 WebUI 自己的手动控制，不会改变 `cvpilot` 的半自动或自动状态。页面隐藏、刷新或关闭时，只在手动控制状态下把普通控制输出归零；半自动/自动继续由 `cvpilot` 服务负责。
+
+服务端为每个优先级维护一个连接栈，只让最高优先级的栈顶连接写入底盘。相同优先级的新连接会排到栈顶；旧连接继续发送命令时只收到状态，不会报错，也不会写硬件。网关在控制权交接时停车，再放行新控制方的命令。高优先级连接断开后，剩余最高优先级连接可以发送新的运动命令。ROS 和本机命令行直连底盘 socket，作为单独的控制方式使用。
+
+## 快速开始
+
+先部署并确认底盘停车：
+
+```powershell
+python tools/opi.py deploy
+python tools/opi.py chassisd-stop
+python tools/opi.py chassisd-state
+python tools/opi.py chassis-ws-state
+```
+
+从仓库根目录的 `board_ip.example.py` 复制一份 `board_ip.py`，在 `BOARDS` 中填板子地址。`deploy` 会处理列表中的板子，其他命令默认使用第一台。
+
+`deploy` 会按文件哈希判断 camera/chassis/ros 哪些服务需要重装。默认只更新变了的服务；需要指定某一项重装时使用：
+
+```powershell
+python tools/opi.py deploy --install-camera
+python tools/opi.py deploy --install-chassis
+python tools/opi.py deploy --install-ros
+```
+
+如果 `deploy` 输出 `a733_chassis_pwm_overlay=needs_reboot`，先重启板子，再运行
+`python tools/opi.py deploy --install-chassis`。
+
+打开页面：
+
+```text
+http://<板子IP>:8766/
+```
+
+页面可用时，顶部连接状态显示底盘在线。第一次驾驶前让车轮架空，确认急停按钮可用。
+
+## 控制页面
+
+页面有三个工作区。
+
+| 工作区 | 用途 |
+|---|---|
+| 控制器 | 视频、控制开关、急停、WASD、速度按钮、目标/实测 `cnt/s`、实时 PWM、转向、计数和事件 |
+| 调试器 | PID、死区扫描和计数指标 |
+| ini 编辑器 | 查看并保存 `/root/config/chassis.ini` 的白名单字段，保存后按页面提示处理 |
+
+驾驶流程：
+
+1. 打开控制器。
+2. 点控制开关，页面显示已接管。
+3. 选择快捷目标，默认按钮使用 `100/500/1000 cnt/s`。
+4. 用 `W/S` 前进后退，用 `A/D` 转向。
+5. 停车时点急停，或松开按键等待目标归零。
+
+控制器重点看这些值：
+
+| 显示 | 含义 |
+|---|---|
+| 目标 `cnt/s` | 当前请求的编码器计数速度 |
+| 实测 `cnt/s` | 编码器测到的计数速度 |
+| 实时 PWM | 当前电机输出，正负号表示方向 |
+| 转向 | 当前转向命令，范围 `-1..1` |
+| 计数 | 编码器累计计数 |
+| 事件 | 最近命令和错误 |
+
+调试器用于死区扫描和速度参数保存。日常驾驶先看控制器。
+
+## 驾驶命令
+
+WebUI、ROS 和命令行最终都会发到板端 socket：
+
+```text
+/run/a733-chassis.sock
+```
+
+常用命令：
+
+```text
+state
+stop
+drive <steering> <rate|pwm> <target> [deadline_monotonic_ns]
+motor_pwm -255..255
+steering -1.0..1.0
+target_encoder_rate <signed cnt/s>
+zero_odom
+```
+
+`motor_pwm` 是开环电机 PWM。数值范围是 `-255..255`，正负号表示方向，绝对值表示输出强度。日常驾驶优先使用 `target_encoder_rate`，死区扫描会临时使用 `motor_pwm`。
+
+`target_encoder_rate` 是闭环速度目标，单位是 signed `cnt/s`。例如 `800` 表示正向 800 counts/s，`-800` 表示反向 800 counts/s。日常速度驾驶使用这个命令。
+
+`steering` 是转向命令，范围 `-1.0..1.0`。`chassisd` 会应用 `steering_gamma` 和 `steering_direction_revert`，再写入内核 `steer -255..255`。舵机机械限位在内核执行。
+
+`zero_odom` 会把当前编码器计数作为新的里程零点，内核 `count` 继续累计。
+
+`[safety] control_timeout_ms` 默认 250 ms。发送方持续驾驶时须在窗口内续发有效运动命令。单轴命令只刷新本轴，任何非中立轴到期都停车。读取状态和底盘 PID 写入不续期。`stop` 会清掉速度闭环、回中并结束限时 beep。内核还有单独的 `[safety] command_timeout_ms`，用于保护底盘进程停写。
+
+`drive` 可带同板 `CLOCK_MONOTONIC` 的绝对纳秒期限，过期后返回 `err expired_drive` 并停车。回执字段 `drive_applied_monotonic_ns` 和 `drive_applied_output` 标出本条命令最后一次成功的 sysfs 写入，输出类型为 `steer`、`motor` 或 `stop`。
+
+## PID 设置
+
+速度控制围绕一件事工作：
+
+```text
+目标 cnt/s - 实测 cnt/s
+```
+
+`chassisd` 每个服务周期读取编码器 `count`，用本周期计数差计算 `measured_encoder_rate`：
+
+```text
+measured_encoder_rate = (count_now - count_prev) * service.hz
+```
+
+默认 `service.hz = 50`，所以 `count`、实测 `cnt/s`、PID 和 WebUI 状态请求都按 50 Hz 走。这里不做滑动平均，页面看到的是 MCU 主循环风格的原始速度值。
+
+PID 参数只在 ini 里维护：
+
+```text
+/root/config/chassis.ini
+```
+
+对应段落：
+
+```ini
+[drive.pid]
+feedforward_pwm = 42.0
+kp = 0.01
+ki = 0.0
+kd = 0.0
+forward_count_sign = 1
+reverse_count_sign = -1
+forward_deadband_pwm = 43
+reverse_deadband_pwm = 41
+max_pwm = 255
+```
+
+字段含义：
+
+| 字段 | 含义 |
+|---|---|
+| `feedforward_pwm` | PID 输出的起始 PWM |
+| `kp/ki/kd` | PID 参数 |
+| `forward_count_sign/reverse_count_sign` | 正反方向的编码器计数符号，取 `1` 或 `-1` |
+| `forward_deadband_pwm/reverse_deadband_pwm` | 正反方向起步 PWM |
+| `max_pwm` | 闭环速度控制允许的最大 PWM |
+
+WebUI 的 PID 面板可以保存 `feedforward_pwm/kp/ki/kd`。保存动作直接写入 `/root/config/chassis.ini`，随后让正在运行的 `chassisd` 执行 `reload_config`。如果当前正在定速且目标仍在允许范围内，控制会继续跑并使用新参数。死区扫描只用于找到起步 PWM，保存后写入同一个 `[drive.pid]` 段。速度是否好用，直接看目标 `cnt/s`、实测 `cnt/s` 和实时 PWM。
+
+轮径、轮距、每毫米计数和真实米每秒换算放在 ROS/运动测量层。`chassisd` 的速度目标保持为 `cnt/s`。
+
+## ROS 使用
+
+ROS adapter 是可选控制方式。它连接同一个 `/run/a733-chassis.sock`，把 topic 转成底盘命令。
+
+常用话题：
+
+```text
+a733/steering             std_msgs/msg/Float32  -1.0..1.0
+a733/motor_pwm            std_msgs/msg/Float32  -255..255
+a733/target_encoder_rate  std_msgs/msg/Float32  signed counts/s
+a733/service_state        std_msgs/msg/String   JSON 状态
+```
+
+示例：
+
+```powershell
+ros2 topic pub --once /a733/steering std_msgs/msg/Float32 "{data: 0.0}"
+ros2 topic pub --rate 20 /a733/target_encoder_rate std_msgs/msg/Float32 "{data: 500.0}"
+ros2 topic pub --once /a733/target_encoder_rate std_msgs/msg/Float32 "{data: 0.0}"
+```
+
+`cmd_vel`、里程计和 `ros2_control` 等物理单位接口，等轮径、轮距、每毫米计数和转向几何测完后再接入。
+
+## 服务检查
+
+底盘服务由 systemd 启动：
+
+```text
+a733-chassis.service
+a733-chassis-ws.service
+```
+
+`a733-chassis.service` 运行：
+
+```text
+/root/src/chassisd/chassisd --config /root/config/chassis.ini --socket /run/a733-chassis.sock
+```
+
+`a733-chassis-ws.service` 运行 WebUI 和 WebSocket：
+
+```text
+/usr/bin/python3 /root/a733_chassis_ws.py --host 0.0.0.0 --port 8766 --socket /run/a733-chassis.sock --static /root/webui
+```
+
+常用检查命令：
+
+```powershell
+python tools/opi.py chassisd-state
+python tools/opi.py chassisd-stop
+python tools/opi.py chassis-ws-state
+```
+
+正常停车状态应看到电机 PWM 为 0、目标速度为 0，页面不再显示运动输出。
+
+## 配置文件
+
+本机默认配置：
+
+```text
+config/chassis.ini
+```
+
+板端运行配置：
+
+```text
+/root/config/chassis.ini
+```
+
+`deploy` 会单独同步 `chassis.ini`：本机新就推到板端，板端新就拉回本机；时间一样但内容不同，使用本机文件。WebUI 改的是板端运行配置，下一次 `deploy` 会把较新的板端配置带回本机。
+
+`config/chassis.ini` 是可编辑配置。板端安装脚本只从这个文件生成内核模块参数和 PWM overlay；WebUI 改的也是板端这份 ini。
+
+`config/chassis.ini` 分成这些段：
+
+| 段 | 主要配置 | 生效方式 |
+|---|---|---|
+| `[service]` | `hz` | `chassisd reload_config` |
+| `[safety]` | `command_timeout_ms` | 板端脚本重载内核模块 |
+| `[pwm.steering]` | pin/channel/hz/us、左右行程、gamma、方向 | gamma/方向由 `chassisd reload_config` 生效；us/行程重载内核模块；channel/hz 改 overlay 后重启板子 |
+| `[pwm.motor]` | forward/reverse pin、channel、hz | 改 overlay 后重启板子 |
+| `[encoder]` | A/B、pin27、GPIO line、每圈计数记录 | GPIO 改动重载内核模块 |
+| `[drive.pid]` | 前馈、PID、正反死区、最大 PWM、正反计数符号 | `chassisd reload_config` |
+| `[odometry]` | `counts_per_mm` | `chassisd reload_config` |
+| `[motion]` | 轮半径、轮距等测量记录 | 当前底盘服务不使用，给 ROS/运动测量层使用 |
+
+ini 编辑器只开放当前服务支持的少数项。页面保存后会提示处理方式：
+
+| 页面提示 | 处理方式 |
+|---|---|
+| 运行时生效 | 写入 ini 后调用 `reload_config` |
+| 重载内核 | 写入 ini 后运行 `/root/install_chassis_service.sh`，重新生成模块参数并重载模块 |
+| 重启板子 | overlay 变了，重启后再运行 `python tools/opi.py deploy --install-chassis` |
+
+页面可改的 ini 项：
+
+```text
+service.hz
+safety.command_timeout_ms
+pwm.steering.steering_left_limit
+pwm.steering.steering_right_limit
+pwm.steering.steering_gamma
+pwm.steering.steering_direction_revert
+drive.pid.feedforward_pwm
+drive.pid.kp
+drive.pid.ki
+drive.pid.kd
+drive.pid.forward_count_sign
+drive.pid.reverse_count_sign
+drive.pid.forward_deadband_pwm
+drive.pid.reverse_deadband_pwm
+drive.pid.max_pwm
+odometry.counts_per_mm
+```
+
+## 二开从这里开始
+
+先按这个顺序看文件：
+
+| 要改的事 | 先看 |
+|---|---|
+| 页面交互、WASD、调试器 | `webui/index.html` |
+| 浏览器命令、ini 白名单 | `tools/a733_chassis_ws.py` |
+| 速度控制、socket 命令、状态输出 | `chassisd/` |
+| ROS topic 适配 | `ros2/a733_chassis/a733_chassis_node.py` |
+| 电机正反两路 PWM、舵机行程、无命令停车 | `kernel/a733_chassis_pwm/` |
+| 编码器 A/B、pin27、计数状态 | `kernel/a733_chassis_counter/` |
+| 部署和板端同步 | `tools/opi.py`、`tools/install_chassis_service.sh` |
+
+改完先跑本机检查：
+
+```powershell
+python tools/opi.py --help
+python tools/a733_chassis_ws.py --self-check
+python -m py_compile tools/opi.py tools/a733_chassis_ws.py
+```
+
+涉及 C++ 或内核模块时，再部署到板端检查：
+
+```powershell
+python tools/opi.py deploy
+python tools/opi.py chassisd-state
+python tools/opi.py chassis-ws-state
+```
+
+## 相关文档
+
+- [底盘接线和硬件检查](chassis-hardware-gpio.md)：排针、GPIO line、PWM channel 和底盘内核模块参数。
+- [板端相机和视频](vision-subsystem.md)：相机、MediaMTX、WebRTC 和视觉处理。

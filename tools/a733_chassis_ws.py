@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import hashlib
+import json
+import re
+import socket
+import subprocess
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+DEFAULT_SOCKET = Path("/run/a733-chassis.sock")
+DEFAULT_STATIC = Path("/root/webui")
+DEFAULT_CONFIG = Path("/root/config/chassis.ini")
+DEFAULT_CAMERA_ENV = Path("/etc/a733-camera.env")
+HTTP_REASONS = {
+    200: "OK",
+    404: "Not Found",
+    405: "Method Not Allowed",
+}
+
+CONFIG_WRITES: dict[tuple[str, str], dict[str, Any]] = {
+    ("service", "hz"): {"type": "float", "min": 1, "max": 200, "apply": "reload_chassisd"},
+    ("safety", "command_timeout_ms"): {"type": "int", "min": 50, "max": 10000, "apply": "reload_kernel"},
+    ("safety", "control_timeout_ms"): {"type": "int", "min": 50, "max": 10000, "apply": "reload_chassisd"},
+    ("pwm.steering", "steering_left_limit"): {"type": "float", "min": 0, "max": 1, "apply": "reload_kernel"},
+    ("pwm.steering", "steering_right_limit"): {"type": "float", "min": 0, "max": 1, "apply": "reload_kernel"},
+    ("pwm.steering", "steering_gamma"): {"type": "float", "min": 0.1, "max": 5, "apply": "reload_chassisd"},
+    ("pwm.steering", "steering_direction_revert"): {"type": "bool", "apply": "reload_chassisd"},
+    ("drive.pid", "feedforward_pwm"): {"type": "float", "min": 0, "max": 255, "apply": "reload_chassisd"},
+    ("drive.pid", "kp"): {"type": "float", "min": 0, "max": 100, "apply": "reload_chassisd"},
+    ("drive.pid", "ki"): {"type": "float", "min": 0, "max": 100, "apply": "reload_chassisd"},
+    ("drive.pid", "kd"): {"type": "float", "min": 0, "max": 100, "apply": "reload_chassisd"},
+    ("drive.pid", "forward_count_sign"): {"type": "sign", "apply": "reload_chassisd"},
+    ("drive.pid", "reverse_count_sign"): {"type": "sign", "apply": "reload_chassisd"},
+    ("drive.pid", "forward_deadband_pwm"): {"type": "int", "min": 0, "max": 255, "apply": "reload_chassisd"},
+    ("drive.pid", "reverse_deadband_pwm"): {"type": "int", "min": 0, "max": 255, "apply": "reload_chassisd"},
+    ("drive.pid", "max_pwm"): {"type": "int", "min": 1, "max": 255, "apply": "reload_chassisd"},
+    ("odometry", "counts_per_mm"): {"type": "float", "min": 0, "max": 100000, "apply": "reload_chassisd"},
+    ("aux", "button_pin"): {"type": "int", "min": 1, "max": 40, "apply": "reload_chassisd"},
+    ("aux", "button_line"): {"type": "int", "min": 0, "max": 511, "apply": "reload_chassisd"},
+    ("aux", "sensor_pin"): {"type": "int", "min": 1, "max": 40, "apply": "reload_chassisd"},
+    ("aux", "sensor_line"): {"type": "int", "min": 0, "max": 511, "apply": "reload_chassisd"},
+    ("aux", "button_debounce_ms"): {"type": "int", "min": 1, "max": 499, "apply": "reload_chassisd"},
+    ("aux", "button_long_ms"): {"type": "int", "min": 500, "max": 10000, "apply": "reload_chassisd"},
+    ("aux", "button_reset_ms"): {"type": "int", "min": 1001, "max": 30000, "apply": "reload_chassisd"},
+    ("aux", "sensor_debounce_ms"): {"type": "int", "min": 1, "max": 10000, "apply": "reload_chassisd"},
+    ("aux", "sensor_target_count"): {"type": "int", "min": 1, "max": 100000, "apply": "reload_chassisd"},
+    ("aux", "sensor_stop_delay_ms"): {"type": "int", "min": 0, "max": 30000, "apply": "reload_chassisd"},
+}
+
+MOTION_KEYS = {"motor_pwm", "target_encoder_rate", "steering", "zero_odom", "beep_ms", "beep_pwm"}
+DRIVE_DEADLINE_KEY = "drive_deadline_monotonic_ns"
+CONTROL_KEYS = MOTION_KEYS | {"stop", DRIVE_DEADLINE_KEY}
+CTRL_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s+0x[0-9a-fA-F]+\s+\(([^)]+)\)\s*:\s*(.*)$")
+
+
+def daemon_request(command: str, socket_path: Path = DEFAULT_SOCKET) -> str:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(0.15)
+        client.connect(str(socket_path))
+        client.sendall((command.strip() + "\n").encode("ascii"))
+        return client.recv(4096).decode("utf-8", "replace").strip()
+
+
+def env_values(path: Path) -> dict[str, str]:
+    values = {}
+    if not path.exists():
+        return values
+    for line in path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if text and not text.startswith("#") and "=" in text:
+            key, value = text.split("=", 1)
+            values[key.strip()] = value.strip()
+    return values
+
+
+def camera_device(env_path: Path = DEFAULT_CAMERA_ENV) -> str:
+    return env_values(env_path).get("CAMERA_DEVICE", "/dev/video0")
+
+
+def camera_control_values(env_path: Path = DEFAULT_CAMERA_ENV) -> dict[str, int]:
+    controls = {}
+    for item in env_values(env_path).get("CAMERA_CONTROLS", "").split(","):
+        if "=" not in item:
+            continue
+        key, value = item.split("=", 1)
+        try:
+            controls[key.strip()] = int(value)
+        except ValueError:
+            pass
+    return controls
+
+
+def write_camera_control_values(values: dict[str, int], env_path: Path = DEFAULT_CAMERA_ENV) -> None:
+    line = "CAMERA_CONTROLS=" + ",".join(f"{key}={values[key]}" for key in sorted(values))
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    for index, old in enumerate(lines):
+        if old.strip().startswith("CAMERA_CONTROLS="):
+            lines[index] = line
+            break
+    else:
+        lines.append(line)
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def camera_controls(env_path: Path = DEFAULT_CAMERA_ENV) -> list[dict[str, Any]]:
+    device = camera_device(env_path)
+    result = subprocess.run(
+        ["v4l2-ctl", "-d", device, "--list-ctrls"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    saved = camera_control_values(env_path)
+    controls = []
+    for line in result.stdout.splitlines():
+        match = CTRL_RE.match(line)
+        if not match:
+            continue
+        name, kind, rest = match.groups()
+        attrs: dict[str, Any] = {"name": name, "type": kind, "inactive": int("inactive" in rest)}
+        for key, value in re.findall(r"([a-z_]+)=(-?\d+)", rest):
+            attrs[key] = int(value)
+        if "value" in attrs:
+            attrs["saved"] = saved.get(name)
+            controls.append(attrs)
+    return controls
+
+
+def save_camera_controls(payload: Any, env_path: Path = DEFAULT_CAMERA_ENV) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("camera_save_must_be_object")
+    specs = {item["name"]: item for item in camera_controls(env_path)}
+    saved = camera_control_values(env_path)
+    device = camera_device(env_path)
+    for key, value in payload.items():
+        if not re.match(r"^[A-Za-z0-9_]+$", key) or key not in specs:
+            raise ValueError(f"camera_unknown={key}")
+        spec = specs[key]
+        number = int(float(value))
+        if ("min" in spec and number < spec["min"]) or ("max" in spec and number > spec["max"]):
+            raise ValueError(f"camera_range={key}")
+        subprocess.run(["v4l2-ctl", "-d", device, "--set-ctrl", f"{key}={number}"], check=True)
+        saved[key] = number
+    write_camera_control_values(saved, env_path)
+    return {"changed": len(payload), "camera_controls": camera_controls(env_path)}
+
+
+def commands_from_json(payload: dict[str, Any]) -> list[str]:
+    if payload == {}:
+        return ["state"]
+    allowed = CONTROL_KEYS
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise ValueError("unsupported command")
+    if payload.get("stop"):
+        return ["stop"]
+    suffix = ""
+    if DRIVE_DEADLINE_KEY in payload:
+        deadline = payload[DRIVE_DEADLINE_KEY]
+        if type(deadline) is not int or not 0 <= deadline < (1 << 63):
+            raise ValueError("invalid drive deadline")
+        if "steering" not in payload or not {"target_encoder_rate", "motor_pwm"}.intersection(payload) or "beep_ms" in payload:
+            raise ValueError("drive deadline requires a paired command")
+        suffix = f" {deadline}"
+    if "beep_ms" in payload:
+        pwm = max(1, min(255, int(float(payload.get("beep_pwm", 1)))))
+        return [f"beep {int(float(payload['beep_ms']))} {pwm}"]
+    if "target_encoder_rate" in payload and "motor_pwm" in payload:
+        raise ValueError("target_encoder_rate_conflicts_with_motor_pwm")
+    commands = ["zero_odom"] if payload.get("zero_odom") else []
+    steering = f"{float(payload['steering']):.6g}" if "steering" in payload else None
+    if "target_encoder_rate" in payload:
+        value = f"{float(payload['target_encoder_rate']):.6g}"
+        commands.append(f"target_encoder_rate {value}" if steering is None else f"drive {steering} rate {value}{suffix}")
+    elif "motor_pwm" in payload:
+        value = max(-255, min(255, int(float(payload["motor_pwm"]))))
+        commands.append(f"motor_pwm {value}" if steering is None else f"drive {steering} pwm {value}{suffix}")
+    elif steering is not None:
+        commands.append(f"steering {steering}")
+    if not commands:
+        raise ValueError("unsupported command")
+    return commands
+
+
+def reply_json(line: str) -> str:
+    if line.startswith("ok"):
+        state: dict[str, Any] = {"status": "ok"}
+        for part in line.split()[1:]:
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            try:
+                state[key] = float(value) if "." in value else int(value)
+            except ValueError:
+                state[key] = value
+        return json.dumps(state, separators=(",", ":"))
+    return json.dumps({"status": "error", "error": line}, separators=(",", ":"))
+
+
+def control_reply(owner: bool, locked: bool, **extra: Any) -> str:
+    data = {"status": "ok", "control_owner": int(owner), "control_locked": int(locked)}
+    data.update(extra)
+    return json.dumps(data, separators=(",", ":"))
+
+
+def parse_ini_entries(path: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    section = ""
+    for line in path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if not text or text.startswith(("#", ";")):
+            continue
+        if text.startswith("[") and text.endswith("]"):
+            section = text[1:-1].strip()
+            continue
+        if "=" not in text or not section:
+            continue
+        key, value = (part.strip() for part in text.split("=", 1))
+        spec = CONFIG_WRITES.get((section, key))
+        entries.append({
+            "section": section,
+            "key": key,
+            "value": value,
+            "writable": 1 if spec else 0,
+            "apply": spec["apply"] if spec else "readonly",
+            "type": spec["type"] if spec else "text",
+        })
+    return entries
+
+
+def validate_config_value(section: str, key: str, value: Any) -> str:
+    spec = CONFIG_WRITES.get((section, key))
+    if not spec:
+        raise ValueError(f"config_readonly={section}.{key}")
+    if spec["type"] == "bool":
+        text = str(value).strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return "true"
+        if text in ("0", "false", "no", "off"):
+            return "false"
+        raise ValueError(f"config_invalid={section}.{key}")
+    try:
+        parsed = int(value) if spec["type"] in ("int", "sign") else float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"config_invalid={section}.{key}") from exc
+    if spec["type"] == "sign":
+        if parsed not in (-1, 1):
+            raise ValueError(f"config_range={section}.{key}")
+        return str(parsed)
+    if parsed < spec["min"] or parsed > spec["max"]:
+        raise ValueError(f"config_range={section}.{key}")
+    if spec["type"] == "int":
+        return str(parsed)
+    return f"{parsed:.6g}"
+
+
+def normalize_config_updates(payload: Any) -> list[tuple[str, str, str]]:
+    if not isinstance(payload, list):
+        raise ValueError("config_updates_must_be_list")
+    updates: list[tuple[str, str, str]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise ValueError("config_update_must_be_object")
+        section = str(item.get("section", "")).strip()
+        key = str(item.get("key", "")).strip()
+        value = validate_config_value(section, key, item.get("value"))
+        updates.append((section, key, value))
+    if not updates:
+        raise ValueError("config_updates_empty")
+    return updates
+
+
+def save_config_updates(path: Path, payload: Any) -> dict[str, Any]:
+    updates = normalize_config_updates(payload)
+    pending = {(section, key): value for section, key, value in updates}
+    found: set[tuple[str, str]] = set()
+    section = ""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    for line in lines:
+        text = line.strip()
+        if text.startswith("[") and text.endswith("]"):
+            section = text[1:-1].strip()
+            out.append(line)
+            continue
+        if "=" in text and section:
+            key = text.split("=", 1)[0].strip()
+            pair = (section, key)
+            if pair in pending:
+                out.append(f"{key} = {pending[pair]}")
+                found.add(pair)
+                continue
+        out.append(line)
+    missing = sorted(f"{section}.{key}" for section, key in pending if (section, key) not in found)
+    if missing:
+        raise ValueError("config_missing=" + ",".join(missing))
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    apply = sorted({CONFIG_WRITES[(section, key)]["apply"] for section, key, _ in updates})
+    return {"changed": len(updates), "apply": apply}
+
+
+class WebSocketServer:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        socket_path: Path,
+        static_dir: Path,
+        config_path: Path,
+    ) -> None:
+        self.host = host
+        self.port = port
+        self.socket_path = socket_path
+        self.static_dir = static_dir
+        self.config_path = config_path
+        self.config_lock = threading.Lock()
+        self.control_lock = threading.RLock()
+        self.control_stacks: dict[int, list[str]] = {}
+        self.control_owner: str | None = None
+
+    def serve_forever(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server.bind((self.host, self.port))
+            server.listen(8)
+            while True:
+                conn, _ = server.accept()
+                threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        with conn:
+            request = conn.recv(4096).decode("utf-8", "replace")
+            method, target = request_target(request)
+            key = ""
+            for line in request.splitlines():
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+                    break
+            if not key:
+                self._serve_http(conn, method, target)
+                return
+            if target != "/ws":
+                conn.sendall(http_response(404, b"not found\n"))
+                return
+            accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+            client_id = uuid.uuid4().hex
+            try:
+                while True:
+                    payload = self._recv(conn)
+                    if payload is None:
+                        return
+                    reply = self._dispatch(payload, client_id)
+                    self._send(conn, reply)
+            finally:
+                self._release_control(client_id)
+
+    def _serve_http(self, conn: socket.socket, method: str, target: str) -> None:
+        if method not in ("GET", "HEAD"):
+            conn.sendall(http_response(405, b"method not allowed\n", method=method))
+            return
+        if target == "/favicon.ico":
+            conn.sendall(http_response(204, b"", method=method))
+            return
+        if target not in ("/", "/index.html"):
+            conn.sendall(http_response(404, b"not found\n", method=method))
+            return
+        try:
+            body = (self.static_dir / "index.html").read_bytes()
+        except OSError:
+            conn.sendall(http_response(404, b"index.html missing\n", method=method))
+            return
+        conn.sendall(http_response(200, body, "text/html; charset=utf-8", method=method))
+
+    def _dispatch(self, payload: str, client_id: str) -> str:
+        try:
+            data = json.loads(payload)
+            if data == {}:
+                return self._state_reply(client_id)
+            if data.get("control_state"):
+                return control_reply(*self._control_state(client_id))
+            if "control_claim" in data:
+                if set(data) != {"control_claim"} or isinstance(data["control_claim"], bool):
+                    raise ValueError("control_claim_must_be_separate")
+                self._claim_control(client_id, int(data["control_claim"]))
+                return self._state_reply(client_id, reveal_control=True)
+            if data.get("config_get"):
+                return self._config_reply()
+            if "config_save" in data:
+                return self._save_config(data["config_save"])
+            if data.get("camera_get"):
+                return json.dumps({"status": "ok", "camera_controls": camera_controls()}, separators=(",", ":"))
+            if "camera_save" in data:
+                return json.dumps({"status": "ok", **save_camera_controls(data["camera_save"])}, separators=(",", ":"))
+            with self.control_lock:
+                if not CONTROL_KEYS.intersection(data) or self.control_owner == client_id:
+                    line = ""
+                    for command in commands_from_json(data):
+                        line = daemon_request(command, self.socket_path)
+                        if line.startswith("err"):
+                            break
+                    return self._reply_with_control(line, client_id)
+            return self._state_reply(client_id)
+        except Exception as exc:
+            return json.dumps({"status": "error", "error": str(exc)}, separators=(",", ":"))
+
+    def _control_state(self, client_id: str) -> tuple[bool, bool]:
+        with self.control_lock:
+            return self.control_owner == client_id, self.control_owner is not None
+
+    def _claim_control(self, client_id: str, priority: int) -> None:
+        with self.control_lock:
+            self._release_control_locked(client_id)
+            self.control_stacks.setdefault(priority, []).append(client_id)
+            self._refresh_control_owner_locked()
+
+    def _release_control(self, client_id: str) -> bool:
+        with self.control_lock:
+            was_owner = self.control_owner == client_id
+            self._release_control_locked(client_id)
+            self._refresh_control_owner_locked()
+            return was_owner
+
+    def _refresh_control_owner_locked(self) -> None:
+        previous_owner = self.control_owner
+        priority = max(self.control_stacks, default=None)
+        self.control_owner = self.control_stacks[priority][-1] if priority is not None else None
+        if previous_owner is not None and previous_owner != self.control_owner:
+            try:
+                daemon_request("stop", self.socket_path)
+            except OSError:
+                # chassisd also expires the old target if its socket is unavailable here.
+                pass
+
+    def _release_control_locked(self, client_id: str) -> None:
+        for priority in list(self.control_stacks):
+            self.control_stacks[priority] = [item for item in self.control_stacks[priority] if item != client_id]
+            if not self.control_stacks[priority]:
+                del self.control_stacks[priority]
+
+    def _reply_with_control(self, line: str, client_id: str) -> str:
+        data = json.loads(reply_json(line))
+        owner, locked = self._control_state(client_id)
+        data["control_owner"] = int(owner)
+        data["control_locked"] = int(locked)
+        return json.dumps(data, separators=(",", ":"))
+
+    def _state_reply(self, client_id: str, reveal_control: bool = True) -> str:
+        line = daemon_request("state", self.socket_path)
+        return self._reply_with_control(line, client_id) if reveal_control else reply_json(line)
+
+    def _config_reply(self) -> str:
+        with self.config_lock:
+            entries = parse_ini_entries(self.config_path)
+        return json.dumps({"status": "ok", "config": entries}, separators=(",", ":"))
+
+    def _save_config(self, payload: Any) -> str:
+        with self.config_lock:
+            result = save_config_updates(self.config_path, payload)
+        if "reload_kernel" in result["apply"]:
+            done = subprocess.run(
+                ["env", "A733_WS_RESTART=0", "/root/install_chassis_service.sh"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            if "needs_reboot" in done.stdout:
+                result["apply"] = ["reboot"]
+                result["message"] = done.stdout.strip().splitlines()[0]
+        if "reload_chassisd" in result["apply"] and "reboot" not in result["apply"]:
+            daemon_request("reload_config", self.socket_path)
+        with self.config_lock:
+            entries = parse_ini_entries(self.config_path)
+        return json.dumps({"status": "ok", "config": entries, **result}, separators=(",", ":"))
+
+    @staticmethod
+    def _recv(conn: socket.socket) -> str | None:
+        header = conn.recv(2)
+        if len(header) < 2:
+            return None
+        opcode = header[0] & 0x0F
+        length = header[1] & 0x7F
+        if opcode == 8:
+            return None
+        if length == 126:
+            length = int.from_bytes(conn.recv(2), "big")
+        elif length == 127:
+            length = int.from_bytes(conn.recv(8), "big")
+        masked = bool(header[1] & 0x80)
+        mask = conn.recv(4) if masked else b""
+        data = bytearray()
+        while len(data) < length:
+            chunk = conn.recv(length - len(data))
+            if not chunk:
+                return None
+            data.extend(chunk)
+        if masked:
+            for index in range(len(data)):
+                data[index] ^= mask[index % 4]
+        return data.decode("utf-8", "replace")
+
+    @staticmethod
+    def _send(conn: socket.socket, payload: str) -> None:
+        data = payload.encode("utf-8")
+        if len(data) < 126:
+            header = bytes([0x81, len(data)])
+        elif len(data) < 65536:
+            header = bytes([0x81, 126]) + len(data).to_bytes(2, "big")
+        else:
+            header = bytes([0x81, 127]) + len(data).to_bytes(8, "big")
+        conn.sendall(header + data)
+
+
+def http_response(status: int, body: bytes, content_type: str = "text/plain; charset=utf-8", *, method: str = "GET") -> bytes:
+    head = (
+        f"HTTP/1.1 {status} {HTTP_REASONS.get(status, 'Status')}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+    return head if method == "HEAD" else head + body
+
+
+def request_target(request: str) -> tuple[str, str]:
+    first = request.splitlines()[0] if request else ""
+    parts = first.split()
+    if len(parts) < 2:
+        return "", ""
+    return parts[0], parts[1].split("?", 1)[0]
+
+
+def self_check() -> None:
+    assert commands_from_json({}) == ["state"]
+    assert commands_from_json({"stop": True}) == ["stop"]
+    assert commands_from_json({"steering": 0}) == ["steering 0"]
+    assert commands_from_json({"zero_odom": True}) == ["zero_odom"]
+    assert commands_from_json({"beep_ms": 120}) == ["beep 120 1"]
+    assert commands_from_json({"beep_ms": 120, "beep_pwm": 8}) == ["beep 120 8"]
+    assert commands_from_json({"motor_pwm": 16}) == ["motor_pwm 16"]
+    assert commands_from_json({"motor_pwm": 999}) == ["motor_pwm 255"]
+    assert commands_from_json({"target_encoder_rate": 600}) == ["target_encoder_rate 600"]
+    assert commands_from_json({"target_encoder_rate": -12.5}) == ["target_encoder_rate -12.5"]
+    assert commands_from_json({"motor_pwm": 16, "steering": -0.25}) == ["drive -0.25 pwm 16"]
+    assert commands_from_json({"target_encoder_rate": -12.5, "steering": 0}) == ["drive 0 rate -12.5"]
+    assert commands_from_json({"zero_odom": True, "target_encoder_rate": 500, "steering": 0}) == ["zero_odom", "drive 0 rate 500"]
+    assert commands_from_json({"target_encoder_rate": 500, "steering": 0, "drive_deadline_monotonic_ns": 123}) == [
+        "drive 0 rate 500 123",
+    ]
+    for payload in (
+        {"unknown_command": 50},
+        {"target_encoder_rate": 1, "motor_pwm": 16},
+        {"motor_pwm": 16, "priority": 100},
+        {"steering": 0, "drive_deadline_monotonic_ns": 123},
+        {"steering": 0, "motor_pwm": 16, "drive_deadline_monotonic_ns": True},
+        {"steering": 0, "motor_pwm": 16, "drive_deadline_monotonic_ns": -1},
+        {"steering": 0, "motor_pwm": 16, "drive_deadline_monotonic_ns": 1 << 63},
+    ):
+        try:
+            commands_from_json(payload)
+            raise AssertionError("unsupported command accepted")
+        except ValueError:
+            pass
+    parsed = json.loads(reply_json("ok count=1 direction=-1 measured_encoder_rate=0.000"))
+    assert parsed["status"] == "ok"
+    assert parsed["count"] == 1
+    assert parsed["direction"] == -1
+    assert parsed["measured_encoder_rate"] == 0.0
+    assert http_response(200, b"ok").startswith(b"HTTP/1.1 200 OK\r\n")
+    assert http_response(404, b"missing", method="HEAD").endswith(b"\r\n\r\n")
+    assert request_target("GET /ws HTTP/1.1\r\n\r\n") == ("GET", "/ws")
+    assert request_target("GET /?x=1 HTTP/1.1\r\n\r\n") == ("GET", "/")
+    import tempfile
+    with tempfile.TemporaryDirectory() as temp_dir:
+        config = Path(temp_dir) / "chassis.ini"
+        config.write_text(
+            "[service]\nhz = 50\n\n[safety]\ncommand_timeout_ms = 2000\n\n[pwm.steering]\nsteering_direction_revert = false\n\n"
+            "[pwm.motor]\nforward_channel = 3\nreverse_channel = 8\n\n"
+            "[drive.pid]\nfeedforward_pwm = 42\nkp = 0.01\nki = 0\nkd = 0\n"
+            "forward_count_sign = 1\nreverse_count_sign = -1\n"
+            "forward_deadband_pwm = 43\nreverse_deadband_pwm = 41\nmax_pwm = 255\n\n"
+            "[aux]\nbutton_pin = 40\nbutton_line = 39\nsensor_pin = 38\nsensor_line = 40\n"
+            "button_debounce_ms = 50\nbutton_long_ms = 1000\nbutton_reset_ms = 3000\nsensor_debounce_ms = 200\n"
+            "sensor_target_count = 1\nsensor_stop_delay_ms = 1000\n",
+            encoding="utf-8",
+        )
+        entries = parse_ini_entries(config)
+        assert any(item["section"] == "service" and item["key"] == "hz" and item["writable"] for item in entries)
+        result = save_config_updates(config, [{"section": "service", "key": "hz", "value": 60}])
+        assert result["apply"] == ["reload_chassisd"]
+        assert "hz = 60" in config.read_text(encoding="utf-8")
+        result = save_config_updates(config, [{"section": "safety", "key": "command_timeout_ms", "value": 1500}])
+        assert result["apply"] == ["reload_kernel"]
+        assert "command_timeout_ms = 1500" in config.read_text(encoding="utf-8")
+        result = save_config_updates(config, [
+            {"section": "service", "key": "hz", "value": 55},
+            {"section": "safety", "key": "command_timeout_ms", "value": 1600},
+        ])
+        assert result["apply"] == ["reload_chassisd", "reload_kernel"]
+        save_config_updates(config, [{"section": "drive.pid", "key": "forward_deadband_pwm", "value": 44}])
+        assert "forward_deadband_pwm = 44" in config.read_text(encoding="utf-8")
+        save_config_updates(config, [{"section": "pwm.steering", "key": "steering_direction_revert", "value": "yes"}])
+        assert "steering_direction_revert = true" in config.read_text(encoding="utf-8")
+        save_config_updates(config, [{"section": "aux", "key": "button_line", "value": 41}])
+        assert "button_line = 41" in config.read_text(encoding="utf-8")
+        save_config_updates(config, [{"section": "aux", "key": "button_reset_ms", "value": 3500}])
+        assert "button_reset_ms = 3500" in config.read_text(encoding="utf-8")
+        result = save_config_updates(config, [{"section": "aux", "key": "sensor_target_count", "value": 3}])
+        assert result["apply"] == ["reload_chassisd"]
+        assert "sensor_target_count = 3" in config.read_text(encoding="utf-8")
+        save_config_updates(config, [{"section": "aux", "key": "sensor_stop_delay_ms", "value": 1200}])
+        assert "sensor_stop_delay_ms = 1200" in config.read_text(encoding="utf-8")
+        try:
+            save_config_updates(config, [{"section": "pwm.motor", "key": "forward_channel", "value": 1}])
+            raise AssertionError("readonly config accepted")
+        except ValueError:
+            pass
+        server = WebSocketServer("127.0.0.1", 0, DEFAULT_SOCKET, DEFAULT_STATIC, config)
+        with patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess([], 0, "a733_chassis_pwm_overlay=needs_reboot\n", ""),
+        ):
+            saved = json.loads(server._save_config([{"section": "safety", "key": "command_timeout_ms", "value": 1700}]))
+        assert saved["apply"] == ["reboot"]
+        assert saved["message"] == "a733_chassis_pwm_overlay=needs_reboot"
+        camera_env = Path(temp_dir) / "a733-camera.env"
+        camera_env.write_text("CAMERA_DEVICE=/dev/video0\nCAMERA_CONTROLS=contrast=24,gamma=140\n", encoding="utf-8")
+        assert camera_device(camera_env) == "/dev/video0"
+        assert camera_control_values(camera_env) == {"contrast": 24, "gamma": 140}
+        write_camera_control_values({"brightness": -20, "contrast": 24}, camera_env)
+        assert "CAMERA_CONTROLS=brightness=-20,contrast=24" in camera_env.read_text(encoding="utf-8")
+        v4l2 = (
+            "                     brightness 0x00980900 (int)    : min=-64 max=64 step=1 default=-20 value=-20\n"
+            "                       contrast 0x00980901 (int)    : min=0 max=64 step=1 default=32 value=24\n"
+            "        white_balance_automatic 0x0098090c (bool)   : default=1 value=1\n"
+        )
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, v4l2, "")):
+            controls = camera_controls(camera_env)
+        assert controls[0]["name"] == "brightness"
+        assert controls[0]["min"] == -64
+        assert controls[1]["saved"] == 24
+    server = WebSocketServer("127.0.0.1", 0, DEFAULT_SOCKET, DEFAULT_STATIC, DEFAULT_CONFIG)
+    assert json.loads(server._dispatch(json.dumps({"control_claim": True}), "x"))["status"] == "error"
+    assert json.loads(server._dispatch(json.dumps({"control_claim": 100, "motor_pwm": 1}), "x"))["status"] == "error"
+    with patch(__name__ + ".daemon_request", return_value="ok") as daemon:
+        server._claim_control("z", 0)
+        assert server._control_state("z")[0]
+        server._claim_control("a", 100)
+        assert server._control_state("a")[0]
+        server._claim_control("b", 100)
+        assert not server._control_state("a")[0]
+        assert server._control_state("b")[0]
+        server._claim_control("c", 200)
+        assert server._control_state("c")[0]
+        server._claim_control("a", 100)
+        assert not server._control_state("a")[0]
+        assert server._release_control("c")
+        assert server._control_state("a")[0]
+        server._claim_control("a", 100)
+        assert server._control_state("a")[0]
+        assert server._release_control("a")
+        assert server._control_state("b")[0]
+        assert server._release_control("b")
+        assert server._control_state("z")[0]
+        daemon.reset_mock()
+        assert json.loads(server._dispatch('{"steering":0,"motor_pwm":70}', "z"))["control_owner"] == 1
+        server._claim_control("top", 100)
+        assert json.loads(server._dispatch('{"steering":0,"motor_pwm":90}', "z"))["control_owner"] == 0
+        assert json.loads(server._dispatch('{"steering":0,"motor_pwm":30}', "top"))["control_owner"] == 1
+        server._release_control("top")
+        assert [call.args[0] for call in daemon.call_args_list] == [
+            "drive 0 pwm 70", "stop", "state", "drive 0 pwm 30", "stop",
+        ]
+    print("self_check=ok")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
+    parser.add_argument("--static", type=Path, default=DEFAULT_STATIC)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--self-check", action="store_true")
+    args = parser.parse_args()
+    if args.self_check:
+        self_check()
+        return
+    server = WebSocketServer(args.host, args.port, args.socket, args.static, args.config)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

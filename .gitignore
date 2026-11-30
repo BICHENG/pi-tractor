@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.cache/
+.playwright-cli/
+.venv/
+venv/
+.env
+*.log
+chassisd/chassisd
+/board_ip.py
+/build/
+/archived/
+/bili/
+/cvpipeline/
+/cvpipeline-orig/
+/assets/orangepi-zero-3w-pinout-source.webp

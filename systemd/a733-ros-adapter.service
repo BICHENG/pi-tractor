@@ -1,0 +1,15 @@
+[Unit]
+Description=A733 ROS adapter
+After=a733-chassis.service
+Requires=a733-chassis.service
+
+[Service]
+WorkingDirectory=/root
+Environment=HOME=/root
+Environment=ROS_LOG_DIR=/root/.ros/log
+ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && python3 /root/a733_chassis_node.py'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

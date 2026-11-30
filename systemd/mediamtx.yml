@@ -1,0 +1,12 @@
+logLevel: info
+rtspAddress: :8554
+webrtcAddress: :8889
+paths:
+  camera:
+    source: publisher
+    runOnInit: /usr/local/bin/a733-camera-stream
+    runOnInitRestart: yes
+  bev:
+    source: publisher
+    runOnInit: /usr/local/bin/a733-bev-stream
+    runOnInitRestart: yes

@@ -1,0 +1,15 @@
+[Unit]
+Description=A733 cvpilot
+After=network-online.target mediamtx.service a733-chassis-ws.service
+Wants=network-online.target mediamtx.service a733-chassis-ws.service
+
+[Service]
+WorkingDirectory=/root/cvpilot
+Environment=HOME=/root
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/cvpilot/run.sh
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

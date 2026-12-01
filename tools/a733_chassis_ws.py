@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+import configparser
 import hashlib
 import json
+import os
 import re
 import socket
 import subprocess
 import threading
 import uuid
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 from unittest.mock import patch
 
@@ -19,6 +22,8 @@ DEFAULT_STATIC = Path("/root/webui")
 DEFAULT_CONFIG = Path("/root/config/chassis.ini")
 DEFAULT_CAMERA_ENV = Path("/etc/a733-camera.env")
 DISCOVERY_ORIGIN = "https://bicheng.github.io"
+STEERING_CENTER = ("pwm.steering", "center_us")
+STEERING_TEST_PRIORITY = 200
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
@@ -30,6 +35,7 @@ CONFIG_WRITES: dict[tuple[str, str], dict[str, Any]] = {
     ("service", "hz"): {"type": "float", "min": 1, "max": 200, "apply": "reload_chassisd"},
     ("safety", "command_timeout_ms"): {"type": "int", "min": 50, "max": 10000, "apply": "reload_kernel"},
     ("safety", "control_timeout_ms"): {"type": "int", "min": 50, "max": 10000, "apply": "reload_chassisd"},
+    STEERING_CENTER: {"type": "int", "min": 1, "max": 2**31 - 1, "apply": "reload_kernel"},
     ("pwm.steering", "steering_left_limit"): {"type": "float", "min": 0, "max": 1, "apply": "reload_kernel"},
     ("pwm.steering", "steering_right_limit"): {"type": "float", "min": 0, "max": 1, "apply": "reload_kernel"},
     ("pwm.steering", "steering_gamma"): {"type": "float", "min": 0.1, "max": 5, "apply": "reload_chassisd"},
@@ -249,8 +255,12 @@ def validate_config_value(section: str, key: str, value: Any) -> str:
             return "false"
         raise ValueError(f"config_invalid={section}.{key}")
     try:
+        if (section, key) == STEERING_CENTER:
+            if isinstance(value, bool) or not float(value).is_integer():
+                raise ValueError("center must be a whole number")
+            value = int(float(value))
         parsed = int(value) if spec["type"] in ("int", "sign") else float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"config_invalid={section}.{key}") from exc
     if spec["type"] == "sign":
         if parsed not in (-1, 1):
@@ -279,12 +289,34 @@ def normalize_config_updates(payload: Any) -> list[tuple[str, str, str]]:
     return updates
 
 
+def replace_config(path: Path, contents: bytes) -> None:
+    path = path.resolve()
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(contents)
+            stream.flush()
+            temporary.chmod(path.stat().st_mode & 0o777)
+            os.fsync(stream.fileno())
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def save_config_updates(path: Path, payload: Any) -> dict[str, Any]:
     updates = normalize_config_updates(payload)
     pending = {(section, key): value for section, key, value in updates}
     found: set[tuple[str, str]] = set()
     section = ""
-    lines = path.read_text(encoding="utf-8").splitlines()
+    current = path.read_text(encoding="utf-8")
+    if STEERING_CENTER in pending:
+        ini = configparser.ConfigParser()
+        ini.read_string(current)
+        limits = ini[STEERING_CENTER[0]]
+        if not (int(limits.getfloat("min_us")) < int(pending[STEERING_CENTER]) < int(limits.getfloat("max_us"))):
+            raise ValueError("steering_center_outside_pulse_range")
+    lines = current.splitlines()
     out: list[str] = []
     for line in lines:
         text = line.strip()
@@ -303,7 +335,7 @@ def save_config_updates(path: Path, payload: Any) -> dict[str, Any]:
     missing = sorted(f"{section}.{key}" for section, key in pending if (section, key) not in found)
     if missing:
         raise ValueError("config_missing=" + ",".join(missing))
-    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    replace_config(path, ("\n".join(out) + "\n").encode())
     apply = sorted({CONFIG_WRITES[(section, key)]["apply"] for section, key, _ in updates})
     return {"changed": len(updates), "apply": apply}
 
@@ -410,6 +442,13 @@ class WebSocketServer:
                 return self._state_reply(client_id)
             if data.get("control_state"):
                 return control_reply(*self._control_state(client_id))
+            if "steering_calibration_claim" in data:
+                if data["steering_calibration_claim"] is not True or len(data) != 1:
+                    raise ValueError("invalid_steering_calibration_claim")
+                with self.control_lock:
+                    self._require_stationary_chassis()
+                    self._claim_control(client_id, STEERING_TEST_PRIORITY)
+                    return self._state_reply(client_id)
             if "control_claim" in data:
                 if set(data) != {"control_claim"} or isinstance(data["control_claim"], bool):
                     raise ValueError("control_claim_must_be_separate")
@@ -418,6 +457,13 @@ class WebSocketServer:
             if data.get("config_get"):
                 return self._config_reply()
             if "config_save" in data:
+                updates = normalize_config_updates(data["config_save"])
+                if any((section, key) == STEERING_CENTER for section, key, _ in updates):
+                    with self.control_lock:
+                        if self.control_owner != client_id or client_id not in self.control_stacks.get(STEERING_TEST_PRIORITY, ()):
+                            raise ValueError("steering_calibration_requires_test_control")
+                        self._require_stationary_chassis()
+                        return self._save_config(data["config_save"], rollback=True)
                 return self._save_config(data["config_save"])
             if data.get("camera_get"):
                 return json.dumps({"status": "ok", "camera_controls": camera_controls()}, separators=(",", ":"))
@@ -480,27 +526,44 @@ class WebSocketServer:
         line = daemon_request("state", self.socket_path)
         return self._reply_with_control(line, client_id) if reveal_control else reply_json(line)
 
+    def _require_stationary_chassis(self) -> None:
+        state = json.loads(reply_json(daemon_request("state", self.socket_path)))
+        if state.get("status") != "ok" or any(state.get(name) != 0 for name in (
+            "motor_enable", "motor_pwm", "target_encoder_rate", "measured_encoder_rate",
+        )):
+            raise ValueError("steering_calibration_requires_stationary_chassis")
+
     def _config_reply(self) -> str:
         with self.config_lock:
             entries = parse_ini_entries(self.config_path)
         return json.dumps({"status": "ok", "config": entries}, separators=(",", ":"))
 
-    def _save_config(self, payload: Any) -> str:
+    @staticmethod
+    def _reload_chassis() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["env", "A733_WS_RESTART=0", "/root/install_chassis_service.sh"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+    def _save_config(self, payload: Any, *, rollback: bool = False) -> str:
         with self.config_lock:
+            previous = self.config_path.read_bytes() if rollback else None
             result = save_config_updates(self.config_path, payload)
-        if "reload_kernel" in result["apply"]:
-            done = subprocess.run(
-                ["env", "A733_WS_RESTART=0", "/root/install_chassis_service.sh"],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            if "needs_reboot" in done.stdout:
-                result["apply"] = ["reboot"]
-                result["message"] = done.stdout.strip().splitlines()[0]
-        if "reload_chassisd" in result["apply"] and "reboot" not in result["apply"]:
-            daemon_request("reload_config", self.socket_path)
-        with self.config_lock:
+            if "reload_kernel" in result["apply"]:
+                try:
+                    done = self._reload_chassis()
+                except (OSError, subprocess.SubprocessError):
+                    if previous is not None:
+                        replace_config(self.config_path, previous)
+                        self._reload_chassis()
+                    raise
+                if "needs_reboot" in done.stdout:
+                    result["apply"] = ["reboot"]
+                    result["message"] = done.stdout.strip().splitlines()[0]
+            if "reload_chassisd" in result["apply"] and "reboot" not in result["apply"]:
+                daemon_request("reload_config", self.socket_path)
             entries = parse_ini_entries(self.config_path)
         return json.dumps({"status": "ok", "config": entries, **result}, separators=(",", ":"))
 
@@ -607,7 +670,8 @@ def self_check() -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         config = Path(temp_dir) / "chassis.ini"
         config.write_text(
-            "[service]\nhz = 50\n\n[safety]\ncommand_timeout_ms = 2000\n\n[pwm.steering]\nsteering_direction_revert = false\n\n"
+            "[service]\nhz = 50\n\n[safety]\ncommand_timeout_ms = 2000\n\n[pwm.steering]\nsteering_direction_revert = false\n"
+            "min_us = 500.0\ncenter_us = 1500.0\nmax_us = 2500.0\n\n"
             "[pwm.motor]\nforward_channel = 3\nreverse_channel = 8\n\n"
             "[drive.pid]\nfeedforward_pwm = 42\nkp = 0.01\nki = 0\nkd = 0\n"
             "forward_count_sign = 1\nreverse_count_sign = -1\n"
@@ -656,6 +720,33 @@ def self_check() -> None:
             saved = json.loads(server._save_config([{"section": "safety", "key": "command_timeout_ms", "value": 1700}]))
         assert saved["apply"] == ["reboot"]
         assert saved["message"] == "a733_chassis_pwm_overlay=needs_reboot"
+
+        claim = '{"steering_calibration_claim":true}'
+        steering_save = {"config_save": [{"section": "pwm.steering", "key": "center_us", "value": 1511}]}
+        before = config.read_bytes()
+        with patch(__name__ + ".daemon_request", return_value="ok motor_enable=1"):
+            assert json.loads(server._dispatch(claim, "calibrator"))["status"] == "error"
+        idle = "ok motor_enable=0 motor_pwm=0 target_encoder_rate=0 measured_encoder_rate=0.000"
+        with patch(__name__ + ".daemon_request", return_value=idle), patch("subprocess.run") as reload:
+            assert json.loads(server._dispatch(json.dumps(steering_save), "calibrator"))["status"] == "error"
+            assert reload.call_count == 0 and config.read_bytes() == before
+            assert json.loads(server._dispatch(claim, "calibrator"))["control_owner"] == 1
+            update = steering_save["config_save"][0]
+            for invalid in (True, 1499.5, 500, 2500):
+                update["value"] = invalid
+                assert json.loads(server._dispatch(json.dumps(steering_save), "calibrator"))["status"] == "error"
+            assert reload.call_count == 0 and config.read_bytes() == before
+            update["value"] = 1511
+            done = subprocess.CompletedProcess([], 0, "", "")
+            reload.side_effect = [subprocess.CalledProcessError(1, "reinstall"), done]
+            assert json.loads(server._dispatch(json.dumps(steering_save), "calibrator"))["status"] == "error"
+            assert reload.call_count == 2 and config.read_bytes() == before
+            reload.side_effect = None
+            reload.return_value = done
+            result = json.loads(server._dispatch(json.dumps(steering_save), "calibrator"))
+            assert result["status"] == "ok" and result["apply"] == ["reload_kernel"]
+            assert config.read_text(encoding="utf-8") == before.decode().replace("center_us = 1500.0", "center_us = 1511")
+
         camera_env = Path(temp_dir) / "a733-camera.env"
         camera_env.write_text("CAMERA_DEVICE=/dev/video0\nCAMERA_CONTROLS=contrast=24,gamma=140\n", encoding="utf-8")
         assert camera_device(camera_env) == "/dev/video0"

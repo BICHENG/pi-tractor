@@ -119,6 +119,10 @@ http://<板子IP>:8766/
 
 调试器用于死区扫描和速度参数保存。日常驾驶先看控制器。
 
+### 校准转向中位
+
+停稳车辆并架空前轮。在 **调试器 → 驱动 → 转向** 将测试值从 `0` 开始微调，点击 **试调中位**，观察前轮是否对正。短时试调结束后，舵机回到已保存中位。页面会保留刚才实际输出的脉宽，点 **保存为中位** 将它写到 `[pwm.steering] center_us`，并重载底盘驱动。保存后，测试值 `0` 对应新中位。
+
 ## 驾驶命令
 
 WebUI、ROS 和命令行最终都会发到板端 socket：
@@ -300,6 +304,7 @@ ini 编辑器只开放当前服务支持的少数项。页面保存后会提示�
 ```text
 service.hz
 safety.command_timeout_ms
+pwm.steering.center_us
 pwm.steering.steering_left_limit
 pwm.steering.steering_right_limit
 pwm.steering.steering_gamma

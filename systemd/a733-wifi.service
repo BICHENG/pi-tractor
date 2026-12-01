@@ -1,0 +1,13 @@
+[Unit]
+Description=A733 Wi-Fi configuration over SSH
+
+[Service]
+ExecStart=/usr/bin/python3 /root/a733_network.py
+RuntimeDirectory=a733-wifi
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

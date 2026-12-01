@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pi Tractor Wi‑Fi</title>
+<style>
+  :root {
+    color-scheme: light;
+    font: 16px/1.5 system-ui, sans-serif;
+    color: #172332;
+    background: #f3f6f8;
+    --accent: #145742;
+    --muted: #4f5e6c;
+    --line: #bccbd2;
+    --error: #a02522;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none; }
+  body { margin: 0; }
+  main { max-width: 39rem; margin: 0 auto; padding: 2.5rem 1.15rem 3rem; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: 1.85rem; line-height: 1.2; letter-spacing: -.025em; }
+  h2 { font-size: 1.18rem; line-height: 1.35; }
+  header p { margin-top: .45rem; color: var(--muted); }
+  section { margin-top: 1.6rem; border-top: 1px solid var(--line); padding-top: 1.25rem; }
+  .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem 1rem; }
+  dl { display: grid; grid-template-columns: 5.6rem 1fr; gap: .4rem 1rem; margin: .85rem 0 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  form { display: grid; gap: .85rem; margin-top: .85rem; }
+  label { display: block; font-weight: 600; }
+  label.password { margin-top: .05rem; }
+  input, select, button { font: inherit; }
+  input[type="text"], input[type="password"], select {
+    display: block; width: 100%; margin-top: .25rem; padding: .65rem .7rem;
+    border: 1px solid var(--line); border-radius: .45rem; color: inherit;
+    background: #fff; min-height: 2.7rem; accent-color: var(--accent);
+  }
+  input::placeholder { color: var(--muted); }
+  .options { display: flex; flex-wrap: wrap; gap: .4rem 1.1rem; }
+  .options label { display: flex; align-items: center; gap: .4rem; min-height: 2.5rem; font-weight: 450; }
+  input[type="checkbox"] { width: 1.15rem; height: 1.15rem; margin: 0; accent-color: var(--accent); }
+  button { min-height: 2.65rem; padding: .5rem .85rem; border: 1px solid var(--line); border-radius: .45rem; cursor: pointer; background: #fff; color: inherit; font-weight: 650; }
+  button:not(:disabled):hover { background: #e9f1ef; }
+  button[type="submit"] { justify-self: start; background: var(--accent); border-color: var(--accent); color: #fff; min-width: 8rem; }
+  button[type="submit"]:not(:disabled):hover { background: #0e4937; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  :disabled { cursor: not-allowed; opacity: .62; }
+  output { color: var(--muted); overflow-wrap: anywhere; }
+  output[data-error] { color: var(--error); }
+  #save-status:empty, #scan-status:empty { display: none; }
+  #scan-status { display: block; margin-top: .55rem; }
+  @media (max-width: 30rem) { main { padding-top: 1.65rem; } }
+</style>
+<main>
+  <header>
+    <h1>Pi Tractor Wi‑Fi</h1>
+    <p>保存后，板子下次开机会在已保存的网络中自动选择。</p>
+  </header>
+
+  <section aria-labelledby="status-heading">
+    <div class="section-head">
+      <h2 id="status-heading">连接状态</h2>
+      <button type="button" id="refresh">刷新</button>
+    </div>
+    <dl>
+      <dt>无线网络</dt><dd id="connected" aria-live="polite">正在读取…</dd>
+      <dt>IPv4</dt><dd id="address">正在读取…</dd>
+      <dt>已保存网络</dt><dd id="saved">正在读取…</dd>
+    </dl>
+  </section>
+
+  <section aria-labelledby="add-heading">
+    <div class="section-head">
+      <h2 id="add-heading">添加 Wi‑Fi</h2>
+      <button type="button" id="scan">扫描附近网络</button>
+    </div>
+    <output id="scan-status" role="status"></output>
+    <form id="profile" method="post" autocomplete="off">
+      <label id="scan-select" hidden>附近网络
+        <select id="networks"></select>
+      </label>
+      <label>网络名称
+        <input id="ssid" name="ssid" type="text" required maxlength="32" placeholder="可手动输入">
+      </label>
+      <label class="password">Wi‑Fi 密码
+        <input id="password" name="password" type="password" required minlength="8" maxlength="64" autocomplete="new-password" placeholder="WPA/WPA2 个人网络">
+      </label>
+      <div class="options">
+        <label><input id="open" type="checkbox"> 开放网络</label>
+        <label><input id="hidden" type="checkbox"> 隐藏网络</label>
+      </div>
+      <button type="submit" id="save">保存到板子</button>
+      <output id="save-status" role="status"></output>
+    </form>
+  </section>
+</main>
+<script>
+  const connected = document.querySelector('#connected');
+  const address = document.querySelector('#address');
+  const saved = document.querySelector('#saved');
+  const refresh = document.querySelector('#refresh');
+  const scan = document.querySelector('#scan');
+  const scanStatus = document.querySelector('#scan-status');
+  const scanSelect = document.querySelector('#scan-select');
+  const networks = document.querySelector('#networks');
+  const form = document.querySelector('#profile');
+  const ssid = document.querySelector('#ssid');
+  const password = document.querySelector('#password');
+  const openNetwork = document.querySelector('#open');
+  const hidden = document.querySelector('#hidden');
+  const save = document.querySelector('#save');
+  const saveStatus = document.querySelector('#save-status');
+
+  function message(output, text, error = false) {
+    output.textContent = text;
+    output.toggleAttribute('data-error', error);
+  }
+
+  async function api(path, data) {
+    const request = data ? {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(data)
+    } : {};
+    const response = await fetch(path, request);
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    return result;
+  }
+
+  async function loadStatus() {
+    refresh.disabled = true;
+    try {
+      const value = await api('/status');
+      connected.textContent = value.connected === true ? (value.ssid || '已连接') :
+        value.connected === false ? '未连接' : '暂时无法读取';
+      address.textContent = value.addresses.join('、') || '暂无地址';
+      saved.textContent = value.saved.join('、') || '暂无已保存网络';
+    } catch (_) {
+      connected.textContent = '读取失败，请检查 SSH 转发后刷新。';
+      address.textContent = saved.textContent = '暂无数据';
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+
+  refresh.addEventListener('click', loadStatus);
+  scan.addEventListener('click', async () => {
+    scan.disabled = true;
+    message(scanStatus, '正在扫描…');
+    try {
+      const value = await api('/scan', {});
+      networks.replaceChildren(new Option('请选择网络', ''));
+      for (const network of value.networks) {
+        networks.add(new Option(network.ssid + ' · ' + network.signal + ' dBm', network.ssid));
+      }
+      scanSelect.hidden = value.networks.length === 0;
+      message(scanStatus, value.networks.length ? '' : '未找到网络，可以手动输入。');
+    } catch (error) {
+      message(scanStatus, error instanceof Error && error.message ? error.message : '扫描失败，可以手动输入。', true);
+    } finally {
+      scan.disabled = false;
+    }
+  });
+  networks.addEventListener('change', () => {
+    if (networks.value) ssid.value = networks.value;
+  });
+  openNetwork.addEventListener('change', () => {
+    password.required = !openNetwork.checked;
+    password.disabled = openNetwork.checked;
+    if (openNetwork.checked) password.value = '';
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    save.disabled = true;
+    message(saveStatus, '正在验证并保存…');
+    try {
+      await api('/profiles', {ssid: ssid.value, password: password.value, hidden: hidden.checked});
+      password.value = '';
+      message(saveStatus, '已保存。板子会在下次开机读取新配置。');
+      await loadStatus();
+    } catch (error) {
+      message(saveStatus, error instanceof Error && error.message ? error.message : '保存失败，请重试。', true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  loadStatus();
+</script>
+</html>

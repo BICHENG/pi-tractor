@@ -40,6 +40,20 @@ http://<板子IP>:8766/
 第一次驾驶前让车轮架空。页面连接成功后，打开控制开关，用 `W/A/S/D`
 驾驶，用急停停车。默认速度按钮是 `100/500/1000 cnt/s`。
 
+## 配置板载 Wi‑Fi
+
+板端使用 Netplan 和 systemd-networkd 时，`deploy` 会安装 Wi‑Fi 页面。只更新页面时，运行 `python tools/opi.py deploy --install-wifi`。
+
+在电脑上用板子的 root SSH 账号开启隧道，再打开 [Wi‑Fi 配置](http://127.0.0.1:8768/)。
+
+```powershell
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8768:/run/a733-wifi/http.sock root@<板子IP>
+```
+
+页面显示 `wlan0` 的连接和已保存网络。可以扫描附近网络，也可手动输入名称。支持开放网络、WPA/WPA2 个人网络和隐藏 SSID。
+
+保存时，Netplan 会先验证新配置。页面将配置写入板端 `/etc/netplan/91-pi-tractor-wifi-ui.yaml`，待下次开机读取。原有 Netplan 文件、无线配置和有线 DHCP 均保留。开机后系统在已保存网络中自动选择。
+
 ## 三份说明书
 
 | 说明书 | 内容 |

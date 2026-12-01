@@ -6,10 +6,15 @@ import hashlib
 import json
 import os
 import re
+import select
+import signal
 import socket
+import struct
 import subprocess
 import threading
+import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -24,6 +29,9 @@ DEFAULT_CAMERA_ENV = Path("/etc/a733-camera.env")
 DISCOVERY_ORIGIN = "https://bicheng.github.io"
 STEERING_CENTER = ("pwm.steering", "center_us")
 STEERING_TEST_PRIORITY = 200
+LIDAR_START = bytes.fromhex("54 a0 04 00 00 00 00 5e")
+LIDAR_STOP = bytes.fromhex("54 a1 04 00 00 00 00 4a")
+LIDAR_HEADER = b"\x54\x2c"
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
@@ -340,6 +348,169 @@ def save_config_updates(path: Path, payload: Any) -> dict[str, Any]:
     return {"changed": len(updates), "apply": apply}
 
 
+def lidar_crc8(data: bytes) -> int:
+    crc = 0
+    for value in data:
+        crc ^= value
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0x4D if crc & 0x80 else 0)) & 0xFF
+    return crc
+
+
+class LidarScanDecoder:
+    def __init__(self) -> None:
+        self.buffer = bytearray()
+        self.points: list[tuple[int, int]] | None = None
+        self.last_angle: int | None = None
+        self.last_wrap_ms: int | None = None
+
+    def feed(self, chunk: bytes) -> Iterator[tuple[float, list[tuple[int, int]]]]:
+        self.buffer.extend(chunk)
+        while True:
+            offset = self.buffer.find(LIDAR_HEADER)
+            if offset < 0:
+                self.buffer[:] = self.buffer[-1:] if self.buffer.endswith(LIDAR_HEADER[:1]) else b""
+                return
+            del self.buffer[:offset]
+            if len(self.buffer) < 47:
+                return
+            frame = bytes(self.buffer[:47])
+            if lidar_crc8(frame[:-1]) != frame[-1]:
+                del self.buffer[0]
+                self.points = None
+                continue
+            del self.buffer[:47]
+            speed, start = struct.unpack_from("<HH", frame, 2)
+            end, timestamp = struct.unpack_from("<HH", frame, 42)
+            span = (end - start) % 36000
+            if start >= 36000 or end >= 36000 or not 1800 <= speed <= 4500 or not 100 <= span <= 2000:
+                self.points = self.last_angle = self.last_wrap_ms = None
+                continue
+            for index in range(12):
+                angle = (start + (span * index + 5) // 11) % 36000
+                if self.last_angle is not None:
+                    step = (angle - self.last_angle + 18000) % 36000 - 18000
+                    if step <= 0:
+                        if step < -200:
+                            self.points = None
+                        continue
+                    if angle < self.last_angle:
+                        if self.points is not None and len(self.points) >= 250 and step <= 200:
+                            if (self.points[0][0] - self.last_angle) % 36000 <= 200:
+                                elapsed = (timestamp - self.last_wrap_ms) % 65536 if self.last_wrap_ms is not None else 0
+                                hz = 1000 / elapsed if 80 <= elapsed <= 225 else speed / 360
+                                yield round(hz, 2), self.points
+                        self.points = []
+                        self.last_wrap_ms = timestamp
+                    elif step > 200:
+                        self.points = None
+                self.last_angle = angle
+                if self.points is not None:
+                    distance, = struct.unpack_from("<H", frame, 6 + index * 3)
+                    self.points.append((angle, distance))
+
+
+class LidarPreview:
+    def __init__(self, device: Path | None) -> None:
+        self.device = device if os.name == "posix" else None
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.thread: threading.Thread | None = None
+        self.last_requested = self.started_at = self.retry_at = 0.0
+        self.status = "unconfigured" if self.device is None else "waiting"
+        self.latest: tuple[float, dict[str, Any]] | None = None
+        self.sequence = 0
+
+    def snapshot(self, *, request_scan: bool) -> dict[str, Any]:
+        now = time.monotonic()
+        with self.lock:
+            if request_scan and self.device is not None:
+                self.last_requested = now
+                if self.thread is None and now >= self.retry_at and not self.stop.is_set():
+                    self.status = "waiting"
+                    self.started_at = now
+                    self.thread = threading.Thread(target=self._read, daemon=True)
+                    self.thread.start()
+            if self.latest is not None:
+                updated, scan = self.latest
+                age = now - updated
+                if age <= 0.55:
+                    return {"status": "live", "age_ms": round(age * 1000), **scan}
+                return {"status": "no_scan"}
+            if self.thread is not None and now - self.started_at > 2:
+                return {"status": "no_scan"}
+            return {"status": self.status}
+
+    def close(self) -> None:
+        self.stop.set()
+        with self.lock:
+            thread = self.thread
+        if thread is not None:
+            thread.join(timeout=1)
+
+    def _read(self) -> None:
+        import fcntl
+        import termios
+
+        status = "waiting"
+        fd = previous = None
+        started = False
+        try:
+            fd = os.open(self.device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.ioctl(fd, termios.TIOCEXCL)
+            previous = termios.tcgetattr(fd)
+            attrs = termios.tcgetattr(fd)
+            attrs[0] = attrs[1] = attrs[3] = 0
+            attrs[2] = termios.CREAD | termios.CLOCAL | termios.CS8
+            attrs[4] = attrs[5] = termios.B230400
+            attrs[6][termios.VMIN] = 1
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
+            termios.tcflush(fd, termios.TCIFLUSH)
+            if os.write(fd, LIDAR_START) != len(LIDAR_START):
+                raise OSError("partial LiDAR start command")
+            started = True
+            last_scan = time.monotonic()
+            parser = LidarScanDecoder()
+            while not self.stop.is_set():
+                with self.lock:
+                    if time.monotonic() - self.last_requested > 3:
+                        break
+                if time.monotonic() - last_scan > 4:
+                    status = "no_scan"
+                    break
+                if not select.select([fd], [], [], 0.15)[0]:
+                    continue
+                data = os.read(fd, 4096)
+                if not data:
+                    raise OSError("LiDAR port closed")
+                for hz, points in parser.feed(data):
+                    last_scan = time.monotonic()
+                    with self.lock:
+                        self.sequence += 1
+                        self.latest = last_scan, {"sequence": self.sequence, "hz": hz, "points": points}
+        except (OSError, termios.error):
+            status = "serial_error"
+        finally:
+            if fd is not None:
+                try:
+                    if started:
+                        os.write(fd, LIDAR_STOP)
+                        termios.tcdrain(fd)
+                    if previous is not None:
+                        termios.tcsetattr(fd, termios.TCSANOW, previous)
+                except (OSError, termios.error):
+                    status = "serial_error"
+                finally:
+                    os.close(fd)
+            with self.lock:
+                self.latest = None
+                self.status = status
+                self.retry_at = time.monotonic() + (1 if status != "waiting" else 0)
+                self.thread = None
+
+
 class WebSocketServer:
     def __init__(
         self,
@@ -348,12 +519,14 @@ class WebSocketServer:
         socket_path: Path,
         static_dir: Path,
         config_path: Path,
+        lidar_device: Path | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.socket_path = socket_path
         self.static_dir = static_dir
         self.config_path = config_path
+        self.lidar = LidarPreview(lidar_device)
         self.config_lock = threading.Lock()
         self.control_lock = threading.RLock()
         self.control_stacks: dict[int, list[str]] = {}
@@ -424,6 +597,10 @@ class WebSocketServer:
             return
         if target == "/favicon.ico":
             conn.sendall(http_response(204, b"", method=method))
+            return
+        if target == "/lidar/scan":
+            data = json.dumps(self.lidar.snapshot(request_scan=method == "GET"), separators=(",", ":")).encode()
+            conn.sendall(http_response(200, data, "application/json; charset=utf-8", method=method))
             return
         if target not in ("/", "/index.html"):
             conn.sendall(http_response(404, b"not found\n", method=method))
@@ -805,13 +982,25 @@ def main() -> None:
     parser.add_argument("--socket", type=Path, default=DEFAULT_SOCKET)
     parser.add_argument("--static", type=Path, default=DEFAULT_STATIC)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--lidar-device", type=Path)
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
     if args.self_check:
         self_check()
         return
-    server = WebSocketServer(args.host, args.port, args.socket, args.static, args.config)
-    server.serve_forever()
+    lidar_device = args.lidar_device
+    if lidar_device is None and "a733-lidar-uart-clock" in env_values(Path("/boot/armbianEnv.txt")).get("user_overlays", "").split():
+        lidar_device = Path("/dev/ttyS2")
+    server = WebSocketServer(args.host, args.port, args.socket, args.static, args.config, lidar_device)
+
+    def stop_server(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop_server)
+    try:
+        server.serve_forever()
+    finally:
+        server.lidar.close()
 
 
 if __name__ == "__main__":

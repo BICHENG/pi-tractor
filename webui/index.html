@@ -75,6 +75,13 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 @media(min-width:1120px){.field-grid{grid-template-columns:repeat(5,1fr)}}
 .events{display:grid;gap:4px;font-size:13px;color:#374151}
 .event{border-bottom:1px solid #e5e7eb;padding:3px 0}
+#debuggerView .tabs{flex-wrap:wrap}
+.lidar-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.lidar-toolbar h2{margin:0}
+.lidar-stat{color:#374151;font-size:13px;font-variant-numeric:tabular-nums}
+#lidarStatus[data-state="live"]{color:#166534;background:#f0fdf4;border-color:#bbd9c5}
+#lidarPlot{display:block;width:100%;height:clamp(300px,60vh,560px);border:1px solid #d1d5db;background:#f8fafc}
+.lidar-note{margin:8px 0 0;color:#4b5563;font-size:13px}
 pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-height:180px;overflow:auto;margin:0}
 @media(max-width:860px){.hero{grid-template-columns:1fr}.panel{order:1}.video-grid{order:2}header{align-items:flex-start;flex-direction:column}.readout{grid-template-columns:1fr 1fr}.line{grid-template-columns:1fr}}
 </style>
@@ -156,6 +163,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
   <button id="debugTabDiagnostics" class="selected" onclick="showDebugPanel('diagnostics')">诊断</button>
   <button id="debugTabDrive" onclick="showDebugPanel('drive')">驱动</button>
   <button id="debugTabVision" onclick="showDebugPanel('vision')">视觉</button>
+  <button id="debugTabLidar" onclick="showDebugPanel('lidar')">雷达</button>
   <button id="debugTabAdvanced" onclick="showDebugPanel('advanced')">高级</button>
   <button id="debugTabLog" onclick="showDebugPanel('log')">日志</button>
 </nav>
@@ -243,6 +251,24 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
   <div id="cvConfigPanels" class="vision-config"></div>
 </section>
 
+<section id="debugLidarPanel" class="debug-panel">
+  <div class="lidar-toolbar">
+    <div class="row">
+      <h2>激光雷达</h2>
+      <span id="lidarStatus" class="pill" role="status">等待扫描</span>
+      <span id="lidarStats" class="lidar-stat"></span>
+    </div>
+    <label class="form"><span class="name">显示半径</span>
+      <select id="lidarRange">
+        <option value="500">0.5 m</option><option value="1000" selected>1 m</option>
+        <option value="2000">2 m</option><option value="4000">4 m</option><option value="8000">8 m</option>
+      </select>
+    </label>
+  </div>
+  <canvas id="lidarPlot" role="img" aria-label="激光雷达实时点云，环线单位为米"></canvas>
+  <p class="lidar-note">雷达原始坐标，图上方为传感器 0°。</p>
+</section>
+
 <section id="debugSteeringPanel" class="debug-panel">
   <h2>转向</h2>
   <div class="form">
@@ -299,6 +325,7 @@ let ws, cvWs, state = {}, cvState = null, cvBevView = "bev", reconnectTimer = 0,
 let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
+let lidarScan = null, lidarRequest = null, lidarTimer = 0;
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
 const deadbandRateThreshold = 50;
@@ -723,21 +750,118 @@ function showMedia(name){
   if(name === "bev") drawCvOverlay();
 }
 function showDebugPanel(name){
-  if(!["diagnostics","drive","vision","advanced","log"].includes(name)) return;
+  if(!["diagnostics","drive","vision","lidar","advanced","log"].includes(name)) return;
   activeDebugPanel = name;
-  [["Diagnostics","diagnostics"],["Drive","drive"],["Vision","vision"],["Advanced","advanced"],["Log","log"]].forEach(([suffix,panel])=>{
+  [["Diagnostics","diagnostics"],["Drive","drive"],["Vision","vision"],["Lidar","lidar"],["Advanced","advanced"],["Log","log"]].forEach(([suffix,panel])=>{
     $("debugTab"+suffix).className = activeDebugPanel === panel ? "selected" : "";
   });
   const groups = {
     diagnostics:["Diagnostics"],
     drive:["Drive","Deadband","Steering"],
     vision:["Vision"],
+    lidar:["Lidar"],
     advanced:["Advanced","Odom"],
     log:["Log"],
   }[name];
-  ["Diagnostics","Drive","Deadband","Steering","Vision","Advanced","Odom","Log"].forEach(suffix=>{
+  ["Diagnostics","Drive","Deadband","Steering","Vision","Lidar","Advanced","Odom","Log"].forEach(suffix=>{
     $("debug"+suffix+"Panel").className = "debug-panel" + (groups.includes(suffix) ? " active" : "");
   });
+  syncLidarPreview();
+}
+function lidarVisible(){return activeDebugPanel === "lidar" && !document.hidden}
+function drawLidar(){
+  if(!lidarVisible()) return;
+  const canvas = $("lidarPlot");
+  const {width, height} = canvas.getBoundingClientRect();
+  const density = Math.min(devicePixelRatio || 1, 2);
+  const rasterWidth = Math.round(width * density), rasterHeight = Math.round(height * density);
+  if(canvas.width !== rasterWidth) canvas.width = rasterWidth;
+  if(canvas.height !== rasterHeight) canvas.height = rasterHeight;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(density, 0, 0, density, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  const x = width / 2, y = height / 2, radius = Math.max(0, Math.min(width, height) / 2 - 24);
+  const range = Number($("lidarRange").value);
+  ctx.strokeStyle = "#cad5e2";
+  ctx.fillStyle = "#41546b";
+  ctx.font = "12px system-ui, sans-serif";
+  ctx.textAlign = "center";
+  ctx.beginPath();
+  ctx.moveTo(x - radius, y); ctx.lineTo(x + radius, y);
+  ctx.moveTo(x, y - radius); ctx.lineTo(x, y + radius);
+  ctx.stroke();
+  for(let ring = 1; ring <= 4; ring++){
+    const r = radius * ring / 4;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillText(`${range * ring / 4000} m`, x + r, y + 15);
+  }
+  ctx.fillText("0°", x, y - radius - 6);
+  if(lidarScan){
+    ctx.fillStyle = "#145c97";
+    for(const [angle, distance] of lidarScan.points){
+      if(distance <= 0 || distance > range) continue;
+      const radians = angle * Math.PI / 18000, r = distance * radius / range;
+      ctx.fillRect(x + Math.sin(radians) * r - 1.35, y - Math.cos(radians) * r - 1.35, 2.7, 2.7);
+    }
+  }
+  ctx.fillStyle = "#1f2937";
+  ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+}
+function renderLidar(data){
+  const status = $("lidarStatus");
+  const labels = {
+    live:"扫描中", waiting:"等待扫描", no_scan:"雷达暂无完整扫描",
+    serial_error:"雷达串口不可用", unconfigured:"板端未配置雷达", offline:"雷达预览连接中断"
+  };
+  if(status.dataset.state !== data.status){
+    status.dataset.state = data.status;
+    status.textContent = labels[data.status] || labels.offline;
+  }
+  const previous = lidarScan;
+  lidarScan = data.status === "live" ? data : null;
+  if(lidarScan){
+    const count = lidarScan.points.filter(([, distance]) => distance > 0).length;
+    text("lidarStats", `${lidarScan.hz.toFixed(1)} Hz · ${count} 点 · 数据年龄 ${lidarScan.age_ms} ms`);
+  }else{
+    text("lidarStats", "");
+  }
+  if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) drawLidar();
+}
+async function pollLidar(){
+  if(!lidarVisible() || lidarRequest) return;
+  const request = new AbortController();
+  lidarRequest = request;
+  const timeout = setTimeout(() => request.abort(), 1500);
+  try{
+    const reply = await fetch("/lidar/scan", {cache:"no-store", signal:request.signal});
+    if(!reply.ok) throw new Error("LiDAR preview unavailable");
+    const data = await reply.json();
+    if(lidarVisible()) renderLidar(data);
+  }catch(_){
+    if(lidarVisible()) renderLidar({status:"offline"});
+  }finally{
+    clearTimeout(timeout);
+    lidarRequest = null;
+    if(lidarVisible()) lidarTimer = setTimeout(() => {lidarTimer = 0; pollLidar()}, 175);
+  }
+}
+function syncLidarPreview(){
+  if(lidarVisible()){
+    drawLidar();
+    if(!lidarTimer) pollLidar();
+  }else{
+    clearTimeout(lidarTimer);
+    lidarTimer = 0;
+    lidarRequest?.abort();
+    lidarScan = null;
+    renderLidar({status:"waiting"});
+  }
+}
+function openLidarLink(){
+  if(location.hash === "#lidar"){
+    showDebugPanel("lidar");
+    $("debugTabLidar").scrollIntoView({block:"start"});
+  }
 }
 function updateControlUi(data={}){
   const owner = Boolean(Number(data.control_owner || 0));
@@ -1195,7 +1319,7 @@ async function loadConfig(){
 }
 function editing(ev){
   const tag = ev.target && ev.target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ev.target?.isContentEditable;
 }
 window.addEventListener("keydown", ev => {
   const k = ev.key.toLowerCase();
@@ -1213,7 +1337,9 @@ window.addEventListener("keyup", ev => {
 });
 window.addEventListener("blur", pageStop);
 window.addEventListener("resize", drawCvOverlay);
-document.addEventListener("visibilitychange", () => { if(document.hidden) pageStop(); });
+window.addEventListener("resize", drawLidar);
+window.addEventListener("hashchange", openLidarLink);
+document.addEventListener("visibilitychange", () => { if(document.hidden) pageStop(); syncLidarPreview(); });
 window.addEventListener("beforeunload",()=>{try{if(controlState==="manual"&&ws&&ws.readyState===1)ws.send(JSON.stringify({stop:true})); if(controlState==="semi") sendCv({manual_target_cnt_s:0})}catch(e){}});
 $("video").src = `http://${location.hostname}:8889/camera/`;
 $("bev").src = `http://${location.hostname}:8889/bev/`;
@@ -1224,12 +1350,14 @@ driveInputs.forEach(([id])=>$(id).addEventListener("input", refreshParamButtons)
 ["driveSlider","maxRate","maxPwm"].forEach(id=>$(id).addEventListener("input", updateDriveControl));
 $("steeringCenterUs").addEventListener("input", () => text("steeringCenterStatus", ""));
 $("previewSteeringCenter").addEventListener("click", previewSteeringCenter);
+$("lidarRange").addEventListener("change", drawLidar);
 $("steeringCenterForm").addEventListener("submit", event => {
   event.preventDefault();
   saveSteeringCenter();
 });
 connect();
 connectCvOverlay();
+openLidarLink();
 setInterval(tick,20);
 </script>
 </body>

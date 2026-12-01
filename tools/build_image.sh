@@ -110,7 +110,7 @@ install -m 0644 "$repo/ros2/a733_chassis/a733_chassis_node.py" "$root/root/a733_
 install -m 0644 "$repo/webui/index.html" "$root/root/webui/index.html"
 install -m 0644 "$repo/cvpilot/"*.py "$repo/cvpilot/cvpilot_config.json" "$root/root/cvpilot/"
 install -m 0755 "$repo/cvpilot/run.sh" "$root/root/cvpilot/run.sh"
-install -m 0644 "$repo/systemd/"* "$root/root/systemd/"
+find "$repo/systemd" -maxdepth 1 -type f -exec install -m 0644 -t "$root/root/systemd" -- {} +
 
 guest /usr/bin/env A733_IMAGE_BUILD=1 A733_IMAGE_KERNEL_RELEASE="$kernel_release" /bin/bash /root/install_chassis_service.sh
 guest /root/src/chassisd/chassisd --config /root/config/chassis.ini --self-check
@@ -132,6 +132,8 @@ guest /usr/bin/env A733_IMAGE_BUILD=1 /bin/bash /root/install_camera.sh
 guest /usr/bin/env A733_IMAGE_BUILD=1 /bin/bash /opt/pi-tractor/tools/install_wifi.sh /opt/pi-tractor/tools /opt/pi-tractor/systemd
 install -D -m 0755 "$repo/tools/a733_updater.py" "$root/usr/local/lib/a733-update/a733_updater.py"
 install -m 0644 "$repo/systemd/a733-update-"* "$root/etc/systemd/system/"
+install -D -m 0644 "$repo/systemd/a733-wifi-ap@.service.d/update.conf" \
+  "$root/etc/systemd/system/a733-wifi-ap@.service.d/update.conf"
 systemctl --root="$root" enable a733-chassis.service a733-chassis-ws.service mediamtx.service a733-cvpilot.service \
   a733-wifi.service a733-update-check.timer a733-update-apply.service
 

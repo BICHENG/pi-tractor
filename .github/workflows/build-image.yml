@@ -76,4 +76,3 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/publish_release.sh dist "$GITHUB_SHA"
-

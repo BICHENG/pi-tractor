@@ -8,18 +8,12 @@ import runpy
 import tarfile
 
 
-def shape(value):
-    if isinstance(value, dict):
-        return {key: shape(child) for key, child in sorted(value.items())}
-    if isinstance(value, list):
-        return [shape(child) for child in value]
-    return type(value).__name__
-
-
 def compatibility(repo: Path, base_sha: str) -> str:
     protected = [
-        'config/chassis.ini', 'tools/image-packages.txt', 'tools/install_camera.sh',
-        'tools/install_chassis_service.sh', 'tools/install_wifi.sh', 'tools/a733_updater.py',
+        'config/chassis.ini', 'cvpilot/cvpilot_config.json', 'tools/a733_updater.py',
+        'tools/build_image.sh', 'tools/build_update_bundle.py', 'tools/image_layout.py',
+        'tools/image-packages.txt', 'tools/install_camera.sh', 'tools/install_chassis_service.sh',
+        'tools/install_wifi.sh',
     ]
     for directory in ('kernel', 'systemd'):
         protected.extend(path.relative_to(repo).as_posix() for path in (repo / directory).rglob('*') if path.is_file())
@@ -27,8 +21,6 @@ def compatibility(repo: Path, base_sha: str) -> str:
     for name in sorted(protected):
         data = (repo / name).read_bytes()
         digest.update(name.encode() + b'\0' + hashlib.sha256(data).digest())
-    cv_config = json.loads((repo / 'cvpilot/cvpilot_config.json').read_text(encoding='utf-8'))
-    digest.update(json.dumps(shape(cv_config), separators=(',', ':')).encode())
     return digest.hexdigest()
 
 

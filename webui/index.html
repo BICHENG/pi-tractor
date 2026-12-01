@@ -266,7 +266,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
     </label>
   </div>
   <canvas id="lidarPlot" role="img" aria-label="激光雷达实时点云，环线单位为米"></canvas>
-  <p class="lidar-note">雷达原始坐标，图上方为传感器 0°。</p>
+  <p class="lidar-note">已校正倒装角度，图上方为雷达 0°。</p>
 </section>
 
 <section id="debugSteeringPanel" class="debug-panel">
@@ -325,7 +325,7 @@ let ws, cvWs, state = {}, cvState = null, cvBevView = "bev", reconnectTimer = 0,
 let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
-let lidarScan = null, lidarRequest = null, lidarTimer = 0;
+let lidarScan = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
 const deadbandRateThreshold = 50;
@@ -798,7 +798,9 @@ function drawLidar(){
   ctx.fillText("0°", x, y - radius - 6);
   if(lidarScan){
     ctx.fillStyle = "#145c97";
-    for(const [angle, distance] of lidarScan.points){
+    const points = lidarScan.points;
+    for(let offset = 0; offset < points.byteLength; offset += 4){
+      const angle = points.getUint16(offset, true), distance = points.getUint16(offset + 2, true);
       if(distance <= 0 || distance > range) continue;
       const radians = angle * Math.PI / 18000, r = distance * radius / range;
       ctx.fillRect(x + Math.sin(radians) * r - 1.35, y - Math.cos(radians) * r - 1.35, 2.7, 2.7);
@@ -806,6 +808,21 @@ function drawLidar(){
   }
   ctx.fillStyle = "#1f2937";
   ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+}
+function scheduleLidarDraw(){
+  if(!lidarVisible() || lidarDraw) return;
+  lidarDraw = requestAnimationFrame(() => {lidarDraw = 0; drawLidar()});
+}
+function decodeLidarScan(buffer){
+  const packet = new DataView(buffer);
+  // PTL1: magic, sequence, hundredths of Hz, ray count, age in ms, then angle/range pairs.
+  if(packet.byteLength < 18 || packet.getUint32(0, true) !== 0x314c5450) throw new Error("Invalid LiDAR frame");
+  const count = packet.getUint16(14, true);
+  if(packet.byteLength !== 18 + 4 * count) throw new Error("Invalid LiDAR point count");
+  return {
+    status:"live", sequence:Number(packet.getBigUint64(4, true)), hz:packet.getUint16(12, true) / 100,
+    age_ms:packet.getUint16(16, true), points:new DataView(buffer, 18),
+  };
 }
 function renderLidar(data){
   const status = $("lidarStatus");
@@ -820,40 +837,57 @@ function renderLidar(data){
   const previous = lidarScan;
   lidarScan = data.status === "live" ? data : null;
   if(lidarScan){
-    const count = lidarScan.points.filter(([, distance]) => distance > 0).length;
+    let count = 0;
+    for(let offset = 2; offset < lidarScan.points.byteLength; offset += 4){
+      if(lidarScan.points.getUint16(offset, true) > 0) count++;
+    }
     text("lidarStats", `${lidarScan.hz.toFixed(1)} Hz · ${count} 点 · 数据年龄 ${lidarScan.age_ms} ms`);
   }else{
     text("lidarStats", "");
   }
-  if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) drawLidar();
+  if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) scheduleLidarDraw();
 }
-async function pollLidar(){
-  if(!lidarVisible() || lidarRequest) return;
-  const request = new AbortController();
-  lidarRequest = request;
-  const timeout = setTimeout(() => request.abort(), 1500);
-  try{
-    const reply = await fetch("/lidar/scan", {cache:"no-store", signal:request.signal});
-    if(!reply.ok) throw new Error("LiDAR preview unavailable");
-    const data = await reply.json();
-    if(lidarVisible()) renderLidar(data);
-  }catch(_){
-    if(lidarVisible()) renderLidar({status:"offline"});
-  }finally{
-    clearTimeout(timeout);
-    lidarRequest = null;
-    if(lidarVisible()) lidarTimer = setTimeout(() => {lidarTimer = 0; pollLidar()}, 175);
-  }
+function connectLidar(){
+  if(!lidarVisible() || lidarSocket) return;
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  const socket = new WebSocket(`${scheme}://${location.host}/lidar/ws`);
+  socket.binaryType = "arraybuffer";
+  lidarSocket = socket;
+  socket.onmessage = event => {
+    if(lidarSocket !== socket || !lidarVisible()) return;
+    try{
+      const data = typeof event.data === "string" ? JSON.parse(event.data) : decodeLidarScan(event.data);
+      clearTimeout(lidarStaleTimer);
+      renderLidar(data);
+      if(data.status === "live") lidarStaleTimer = setTimeout(() => renderLidar({status:"no_scan"}), 650);
+    }catch(_){
+      socket.close();
+    }
+  };
+  socket.onerror = () => socket.close();
+  socket.onclose = () => {
+    if(lidarSocket !== socket) return;
+    clearTimeout(lidarStaleTimer);
+    lidarSocket = null;
+    if(lidarVisible()){
+      renderLidar({status:"offline"});
+      lidarTimer = setTimeout(() => {lidarTimer = 0; connectLidar()}, 750);
+    }
+  };
 }
 function syncLidarPreview(){
   if(lidarVisible()){
-    drawLidar();
-    if(!lidarTimer) pollLidar();
+    scheduleLidarDraw();
+    if(!lidarTimer) connectLidar();
   }else{
     clearTimeout(lidarTimer);
+    clearTimeout(lidarStaleTimer);
+    cancelAnimationFrame(lidarDraw);
     lidarTimer = 0;
-    lidarRequest?.abort();
-    lidarScan = null;
+    lidarDraw = 0;
+    const socket = lidarSocket;
+    lidarSocket = null;
+    socket?.close();
     renderLidar({status:"waiting"});
   }
 }

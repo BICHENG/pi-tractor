@@ -31,10 +31,15 @@ STEERING_CENTER = ("pwm.steering", "center_us")
 STEERING_TEST_PRIORITY = 200
 LIDAR_START = bytes.fromhex("54 a0 04 00 00 00 00 5e")
 LIDAR_STOP = bytes.fromhex("54 a1 04 00 00 00 00 4a")
+LIDAR_SPEED_3600 = bytes.fromhex("54 a2 04 10 0e 00 00 73")
 LIDAR_HEADER = b"\x54\x2c"
+LIDAR_MOUNT_INVERTED = True
+LIDAR_PREVIEW_HEADER = struct.Struct("<4sQHHH")
+LIDAR_PREVIEW_POINT = struct.Struct("<HH")
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
+    403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
 }
@@ -363,8 +368,15 @@ class LidarScanDecoder:
         self.points: list[tuple[int, int]] | None = None
         self.last_angle: int | None = None
         self.last_wrap_ms: int | None = None
+        self.crc_errors = 0
+        self.dropped_sweeps = 0
 
-    def feed(self, chunk: bytes) -> Iterator[tuple[float, list[tuple[int, int]]]]:
+    def _discard_sweep(self) -> None:
+        if self.points is not None:
+            self.dropped_sweeps += 1
+            self.points = None
+
+    def feed(self, chunk: bytes) -> Iterator[tuple[float, int, list[tuple[int, int]]]]:
         self.buffer.extend(chunk)
         while True:
             offset = self.buffer.find(LIDAR_HEADER)
@@ -377,14 +389,16 @@ class LidarScanDecoder:
             frame = bytes(self.buffer[:47])
             if lidar_crc8(frame[:-1]) != frame[-1]:
                 del self.buffer[0]
-                self.points = None
+                self.crc_errors += 1
+                self._discard_sweep()
                 continue
             del self.buffer[:47]
             speed, start = struct.unpack_from("<HH", frame, 2)
             end, timestamp = struct.unpack_from("<HH", frame, 42)
             span = (end - start) % 36000
             if start >= 36000 or end >= 36000 or not 1800 <= speed <= 4500 or not 100 <= span <= 2000:
-                self.points = self.last_angle = self.last_wrap_ms = None
+                self._discard_sweep()
+                self.last_angle = self.last_wrap_ms = None
                 continue
             for index in range(12):
                 angle = (start + (span * index + 5) // 11) % 36000
@@ -392,18 +406,21 @@ class LidarScanDecoder:
                     step = (angle - self.last_angle + 18000) % 36000 - 18000
                     if step <= 0:
                         if step < -200:
-                            self.points = None
+                            self._discard_sweep()
                         continue
                     if angle < self.last_angle:
-                        if self.points is not None and len(self.points) >= 250 and step <= 200:
-                            if (self.points[0][0] - self.last_angle) % 36000 <= 200:
+                        if self.points is not None:
+                            closes_circle = (self.points[0][0] - self.last_angle) % 36000 <= 200 if self.points else False
+                            if len(self.points) >= 250 and step <= 200 and closes_circle:
                                 elapsed = (timestamp - self.last_wrap_ms) % 65536 if self.last_wrap_ms is not None else 0
                                 hz = 1000 / elapsed if 80 <= elapsed <= 225 else speed / 360
-                                yield round(hz, 2), self.points
+                                yield round(hz, 2), speed, self.points
+                            else:
+                                self._discard_sweep()
                         self.points = []
                         self.last_wrap_ms = timestamp
                     elif step > 200:
-                        self.points = None
+                        self._discard_sweep()
                 self.last_angle = angle
                 if self.points is not None:
                     distance, = struct.unpack_from("<H", frame, 6 + index * 3)
@@ -413,38 +430,67 @@ class LidarScanDecoder:
 class LidarPreview:
     def __init__(self, device: Path | None) -> None:
         self.device = device if os.name == "posix" else None
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
         self.last_requested = self.started_at = self.retry_at = 0.0
         self.status = "unconfigured" if self.device is None else "waiting"
-        self.latest: tuple[float, dict[str, Any]] | None = None
+        self.latest: tuple[float, dict[str, Any], bytes] | None = None
         self.sequence = 0
+        self.revision = 0
+        self.subscribers = 0
+
+    def _start_worker(self, now: float) -> None:
+        if self.device is None or self.thread is not None or now < self.retry_at or self.stop.is_set():
+            return
+        self.status = "waiting"
+        self.started_at = now
+        self.thread = threading.Thread(target=self._read, daemon=True)
+        self.thread.start()
+        self.revision += 1
+        self.changed.notify_all()
+
+    def _snapshot(self, now: float) -> tuple[dict[str, Any], bytes]:
+        if self.latest is not None:
+            updated, scan, encoded = self.latest
+            age = now - updated
+            if age <= 0.55:
+                return {"status": "live", "age_ms": round(age * 1000), **scan}, encoded
+            return {"status": "no_scan"}, b""
+        if self.thread is not None and now - self.started_at > 2:
+            return {"status": "no_scan"}, b""
+        return {"status": self.status}, b""
 
     def snapshot(self, *, request_scan: bool) -> dict[str, Any]:
-        now = time.monotonic()
-        with self.lock:
+        with self.changed:
+            now = time.monotonic()
             if request_scan and self.device is not None:
                 self.last_requested = now
-                if self.thread is None and now >= self.retry_at and not self.stop.is_set():
-                    self.status = "waiting"
-                    self.started_at = now
-                    self.thread = threading.Thread(target=self._read, daemon=True)
-                    self.thread.start()
-            if self.latest is not None:
-                updated, scan = self.latest
-                age = now - updated
-                if age <= 0.55:
-                    return {"status": "live", "age_ms": round(age * 1000), **scan}
-                return {"status": "no_scan"}
-            if self.thread is not None and now - self.started_at > 2:
-                return {"status": "no_scan"}
-            return {"status": self.status}
+                self._start_worker(now)
+            return self._snapshot(now)[0]
+
+    def subscribe(self) -> None:
+        with self.changed:
+            self.subscribers += 1
+            self._start_worker(time.monotonic())
+
+    def unsubscribe(self) -> None:
+        with self.changed:
+            self.subscribers -= 1
+
+    def wait_for_update(self, seen: int) -> tuple[int, dict[str, Any], bytes]:
+        with self.changed:
+            self._start_worker(time.monotonic())
+            if seen == self.revision and not self.stop.is_set():
+                self.changed.wait(timeout=0.15)
+            status, encoded = self._snapshot(time.monotonic())
+            return self.revision, status, encoded
 
     def close(self) -> None:
         self.stop.set()
-        with self.lock:
+        with self.changed:
             thread = self.thread
+            self.changed.notify_all()
         if thread is not None:
             thread.join(timeout=1)
 
@@ -455,6 +501,18 @@ class LidarPreview:
         status = "waiting"
         fd = previous = None
         started = False
+
+        def uart_errors(port: int) -> int | None:
+            try:
+                counters = fcntl.ioctl(port, 0x545D, bytes(80))  # TIOCGICOUNT
+                return sum(struct.unpack("20i", counters)[6:11])
+            except OSError:
+                return None
+
+        def send(port: int, command: bytes) -> None:
+            if os.write(port, command) != len(command):
+                raise OSError("partial LiDAR command")
+
         try:
             fd = os.open(self.device, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -468,28 +526,51 @@ class LidarPreview:
             attrs[6][termios.VTIME] = 0
             termios.tcsetattr(fd, termios.TCSANOW, attrs)
             termios.tcflush(fd, termios.TCIFLUSH)
-            if os.write(fd, LIDAR_START) != len(LIDAR_START):
-                raise OSError("partial LiDAR start command")
+            initial_uart_errors = uart_errors(fd)
+            send(fd, LIDAR_START)
             started = True
+            if self.stop.wait(0.1):
+                return
+            send(fd, LIDAR_SPEED_3600)
             last_scan = time.monotonic()
+            next_speed_command = last_scan + 1.0
             parser = LidarScanDecoder()
             while not self.stop.is_set():
-                with self.lock:
-                    if time.monotonic() - self.last_requested > 3:
+                with self.changed:
+                    if not self.subscribers and time.monotonic() - self.last_requested > 3:
                         break
                 if time.monotonic() - last_scan > 4:
                     status = "no_scan"
                     break
                 if not select.select([fd], [], [], 0.15)[0]:
                     continue
-                data = os.read(fd, 4096)
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
                 if not data:
                     raise OSError("LiDAR port closed")
-                for hz, points in parser.feed(data):
+                for hz, speed, points in parser.feed(data):
                     last_scan = time.monotonic()
-                    with self.lock:
+                    if speed < 3300 and last_scan >= next_speed_command:
+                        send(fd, LIDAR_SPEED_3600)
+                        next_speed_command = last_scan + 1.0
+                    # Match the reference's upside-down mount while preserving acquisition order.
+                    if LIDAR_MOUNT_INVERTED:
+                        points = [(36000 - angle, distance) for angle, distance in points]
+                    encoded = b"".join(LIDAR_PREVIEW_POINT.pack(*point) for point in points)
+                    current_uart_errors = uart_errors(fd)
+                    uart_error_count = None
+                    if initial_uart_errors is not None and current_uart_errors is not None:
+                        uart_error_count = max(0, current_uart_errors - initial_uart_errors)
+                    with self.changed:
                         self.sequence += 1
-                        self.latest = last_scan, {"sequence": self.sequence, "hz": hz, "points": points}
+                        scan = {"sequence": self.sequence, "hz": hz, "points": points,
+                                "crc_errors": parser.crc_errors, "dropped_sweeps": parser.dropped_sweeps,
+                                "uart_errors": uart_error_count}
+                        self.latest = last_scan, scan, encoded
+                        self.revision += 1
+                        self.changed.notify_all()
         except (OSError, termios.error):
             status = "serial_error"
         finally:
@@ -504,11 +585,13 @@ class LidarPreview:
                     status = "serial_error"
                 finally:
                     os.close(fd)
-            with self.lock:
+            with self.changed:
                 self.latest = None
                 self.status = status
                 self.retry_at = time.monotonic() + (1 if status != "waiting" else 0)
                 self.thread = None
+                self.revision += 1
+                self.changed.notify_all()
 
 
 class WebSocketServer:
@@ -555,9 +638,17 @@ class WebSocketServer:
             if not key:
                 self._serve_http(conn, method, target, headers)
                 return
-            if target != "/ws":
+            if target not in ("/ws", "/lidar/ws"):
                 conn.sendall(http_response(404, b"not found\n"))
                 return
+            if target == "/lidar/ws":
+                if method != "GET":
+                    conn.sendall(http_response(405, b"method not allowed\n", method=method))
+                    return
+                origin, host = headers.get("origin"), headers.get("host")
+                if origin is not None and (host is None or origin not in (f"http://{host}", f"https://{host}")):
+                    conn.sendall(http_response(403, b"origin not allowed\n"))
+                    return
             accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
             conn.sendall(
                 (
@@ -567,6 +658,9 @@ class WebSocketServer:
                     f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
                 ).encode("ascii")
             )
+            if target == "/lidar/ws":
+                self._stream_lidar(conn)
+                return
             client_id = uuid.uuid4().hex
             try:
                 while True:
@@ -577,6 +671,77 @@ class WebSocketServer:
                     self._send(conn, reply)
             finally:
                 self._release_control(client_id)
+
+    def _stream_lidar(self, conn: socket.socket) -> None:
+        conn.settimeout(0.65)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        revision = -1
+        last_sent = None
+        next_ping = time.monotonic() + 5
+        waiting_for_pong = False
+        self.lidar.subscribe()
+        try:
+            while not self.lidar.stop.is_set():
+                if select.select([conn], [], [], 0)[0]:
+                    frame = self._recv_lidar_control(conn)
+                    if frame is None:
+                        return
+                    opcode, payload = frame
+                    if opcode == 8:
+                        self._send_frame(conn, 8, payload)
+                        return
+                    if opcode == 9:
+                        self._send_frame(conn, 10, payload)
+                    if opcode == 10 and not payload:
+                        waiting_for_pong = False
+                now = time.monotonic()
+                if now >= next_ping:
+                    if waiting_for_pong:
+                        return
+                    self._send_frame(conn, 9, b"")
+                    waiting_for_pong = True
+                    next_ping = now + 5
+                revision, scan, points = self.lidar.wait_for_update(revision)
+                marker = (scan["status"], scan.get("sequence"))
+                if marker == last_sent:
+                    continue
+                if scan["status"] == "live":
+                    header = LIDAR_PREVIEW_HEADER.pack(
+                        b"PTL1", scan["sequence"], round(scan["hz"] * 100), len(scan["points"]), scan["age_ms"],
+                    )
+                    self._send_frame(conn, 2, header + points)
+                else:
+                    self._send(conn, json.dumps(scan, separators=(",", ":")))
+                last_sent = marker
+        except OSError:
+            pass
+        finally:
+            self.lidar.unsubscribe()
+
+    @staticmethod
+    def _recv_lidar_control(conn: socket.socket) -> tuple[int, bytes] | None:
+        def read_exact(count: int) -> bytes:
+            result = bytearray()
+            while len(result) < count:
+                chunk = conn.recv(count - len(result))
+                if not chunk:
+                    break
+                result.extend(chunk)
+            return bytes(result)
+
+        header = read_exact(2)
+        if len(header) != 2:
+            return None
+        opcode = header[0] & 0x0F
+        length = header[1] & 0x7F
+        if header[0] not in (0x88, 0x89, 0x8A) or not header[1] & 0x80 or length > 125 or (opcode == 8 and length == 1):
+            WebSocketServer._send_frame(conn, 8, struct.pack("!H", 1002))
+            return None
+        mask_and_data = read_exact(4 + length)
+        if len(mask_and_data) != 4 + length:
+            return None
+        return opcode, bytes(value ^ mask_and_data[index % 4] for index, value in enumerate(mask_and_data[4:]))
 
     def _serve_http(self, conn: socket.socket, method: str, target: str, headers: dict[str, str]) -> None:
         if target == "/discover":
@@ -772,13 +937,17 @@ class WebSocketServer:
 
     @staticmethod
     def _send(conn: socket.socket, payload: str) -> None:
-        data = payload.encode("utf-8")
+        WebSocketServer._send_frame(conn, 1, payload.encode("utf-8"))
+
+    @staticmethod
+    def _send_frame(conn: socket.socket, opcode: int, data: bytes) -> None:
+        first = 0x80 | opcode
         if len(data) < 126:
-            header = bytes([0x81, len(data)])
+            header = bytes([first, len(data)])
         elif len(data) < 65536:
-            header = bytes([0x81, 126]) + len(data).to_bytes(2, "big")
+            header = bytes([first, 126]) + len(data).to_bytes(2, "big")
         else:
-            header = bytes([0x81, 127]) + len(data).to_bytes(8, "big")
+            header = bytes([first, 127]) + len(data).to_bytes(8, "big")
         conn.sendall(header + data)
 
 
@@ -804,6 +973,7 @@ def request_target(request: str) -> tuple[str, str]:
 
 
 def self_check() -> None:
+    assert all(lidar_crc8(command[:-1]) == command[-1] for command in (LIDAR_START, LIDAR_SPEED_3600, LIDAR_STOP))
     assert commands_from_json({}) == ["state"]
     assert commands_from_json({"stop": True}) == ["stop"]
     assert commands_from_json({"steering": 0}) == ["steering 0"]

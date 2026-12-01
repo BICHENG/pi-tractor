@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="net", ENV{DEVTYPE}=="wlan", KERNEL!="wlan0", KERNEL!="p2p-*", SUBSYSTEMS=="usb", ENV{ID_NET_MANAGED_BY}="io.github.bicheng.pitractor", TAG+="systemd", ENV{SYSTEMD_WANTS}+="a733-wifi-ap@.service"

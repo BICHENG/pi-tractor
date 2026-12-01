@@ -42,9 +42,17 @@ http://<板子IP>:8766/
 
 ## 配置板载 Wi‑Fi
 
-板端使用 Netplan 和 systemd-networkd 时，`deploy` 会安装 Wi‑Fi 页面。只更新页面时，运行 `python tools/opi.py deploy --install-wifi`。
+板端使用 Netplan 和 systemd-networkd 时，`deploy` 会安装 Wi-Fi 页面和 USB 热插拔规则。只更新配网组件时，运行 `python tools/opi.py deploy --install-wifi`。
 
-在电脑上用板子的 root SSH 账号开启隧道，再打开 [Wi‑Fi 配置](http://127.0.0.1:8768/)。
+### 插入 USB 网卡配网
+
+插入支持 2.4 GHz AP 模式的 USB 无线网卡。板子会开启一个名为 `PiTractor-Setup-XXXXXX` 的热点，板载 `wlan0` 仍用于连接普通 Wi‑Fi。每台板子的密码在第一次启动热点时随机生成，板端物理控制台会显示热点名和密码。也可以用已授权的 root 账号读取 `/var/lib/a733-wifi/ap-key`。
+
+用这份密码加入热点。保持连接并打开 [板端 Wi-Fi 页面](http://192.168.77.1/)，用户名填 `setup`，密码填同一个热点密码。热点用于本地配网，不提供 Internet。拔出 USB 网卡即关闭热点。
+
+### 通过 SSH 配网
+
+在电脑上用板子的 root SSH 账号开启隧道，再打开 [本机 Wi‑Fi 页面](http://127.0.0.1:8768/)。
 
 ```powershell
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8768:/run/a733-wifi/http.sock root@<板子IP>

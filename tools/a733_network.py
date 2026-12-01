@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import base64
+import fcntl
+import hmac
 import json
 import os
 import re
@@ -13,6 +16,7 @@ import yaml
 
 
 INTERFACE = "wlan0"
+AP_ADDRESS = "192.168.77.1"
 NETPLAN_DIRS = ("lib/netplan", "etc/netplan", "run/netplan")
 PROFILE_FILE = Path("etc/netplan/91-pi-tractor-wifi-ui.yaml")
 SOCKET_PATH = "/run/a733-wifi/http.sock"
@@ -83,6 +87,13 @@ def validate_netplan(root: Path, new_config: bytes) -> None:
 
 def save_network(root: Path, ssid: str, access_point: dict) -> None:
     path = root / PROFILE_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with (path.parent / ".a733-wifi.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        write_profile(root, path, ssid, access_point)
+
+
+def write_profile(root: Path, path: Path, ssid: str, access_point: dict) -> None:
     if path.is_symlink():
         raise WifiError("Wi‑Fi 保存文件由系统管理，请先检查板端 Netplan 配置。")
     previous = path.read_bytes() if path.exists() else None
@@ -104,7 +115,6 @@ def save_network(root: Path, ssid: str, access_point: dict) -> None:
     except (OSError, subprocess.SubprocessError):
         raise WifiError("Netplan 未通过验证。请检查网络名称、密码和板端配置。") from None
 
-    path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, prefix=".pi-tractor-wifi-", delete=False) as staged:
         temporary = Path(staged.name)
         try:
@@ -182,6 +192,8 @@ class WifiHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if code == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="Pi Tractor Wi-Fi"')
         self.send_header(
             "Content-Security-Policy",
             "default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; "
@@ -190,13 +202,26 @@ class WifiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def local_host(self) -> bool:
+    def allow_access(self) -> bool:
         hosts = self.headers.get_all("Host", [])
-        return len(hosts) == 1 and LOCAL_HOST.fullmatch(hosts[0]) is not None
+        ap_key = getattr(self.server, "ap_key", None)
+        if ap_key is None:
+            if len(hosts) == 1 and LOCAL_HOST.fullmatch(hosts[0]):
+                return True
+            self.reply(403, {"error": "请通过本机 SSH 转发访问。"})
+            return False
+        if hosts not in ([AP_ADDRESS], [f"{AP_ADDRESS}:80"]):
+            self.reply(403, {"error": f"请通过 http://{AP_ADDRESS}/ 打开管理页。"})
+            return False
+        credentials = self.headers.get_all("Authorization", [])
+        expected = b"Basic " + base64.b64encode(f"setup:{ap_key}".encode("ascii"))
+        if len(credentials) != 1 or not hmac.compare_digest(credentials[0].encode("utf-8"), expected):
+            self.reply(401, {"error": "请使用 setup 和板子的 AP 密码登录。"})
+            return False
+        return True
 
     def do_GET(self) -> None:
-        if not self.local_host():
-            self.reply(403, {"error": "请通过本机 SSH 转发访问。"})
+        if not self.allow_access():
             return
         try:
             if self.path == "/":
@@ -209,7 +234,9 @@ class WifiHandler(BaseHTTPRequestHandler):
             self.reply(500, {"error": "读取失败。请检查板端网络服务。"})
 
     def do_POST(self) -> None:
-        if not self.local_host() or self.headers.get_all("Origin", []) != [f"http://{self.headers['Host']}"]:
+        if not self.allow_access():
+            return
+        if self.headers.get_all("Origin", []) != [f"http://{self.headers['Host']}"]:
             self.reply(403, {"error": "请从本机管理页面提交。"})
             return
         lengths = self.headers.get_all("Content-Length", [])

@@ -1,0 +1,12 @@
+[Unit]
+Description=A733 USB Wi-Fi setup AP
+BindsTo=%i.device
+After=%i.device nftables.service systemd-networkd.service
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/a733-wifi/a733_wifi_ap.py %f
+StateDirectory=a733-wifi
+StateDirectoryMode=0700
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=15

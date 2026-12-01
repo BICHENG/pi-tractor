@@ -110,7 +110,8 @@ CHASSIS_ROOT_FILES = {
 CAMERA_SYSTEMD_FILES = {"a733-camera.env", "a733-cvpilot.service", "mediamtx.yml", "mediamtx.service"}
 CHASSIS_SYSTEMD_FILES = {"a733-chassis.service", "a733-chassis-ws.service"}
 ROS_SYSTEMD_FILES = {"a733-ros-adapter.service"}
-WIFI_FILES = ("a733_network.py", "network.html")
+WIFI_FILES = ("a733_network.py", "a733_wifi_ap.py", "install_wifi.sh", "network.html")
+WIFI_SYSTEMD_FILES = ("a733-wifi.service", "a733-wifi-ap@.service", "82-a733-wifi-ap.rules")
 CHASSIS_WIRING = {
     "pwm.steering": {"pin", "channel"},
     "pwm.motor": {"forward_pin", "reverse_pin", "forward_channel", "reverse_channel"},
@@ -130,7 +131,11 @@ INSTALLED_SERVICE_FILES = {
         "/etc/systemd/system/a733-chassis-ws.service",
         "/root/src/chassisd/chassisd",
     ),
-    "wifi": ("/etc/systemd/system/a733-wifi.service",),
+    "wifi": (
+        "/etc/systemd/system/a733-wifi.service",
+        "/etc/systemd/system/a733-wifi-ap@.service",
+        "/etc/udev/rules.d/82-a733-wifi-ap.rules",
+    ),
 }
 CHASSISD_FILES = [
     "Makefile",
@@ -146,7 +151,7 @@ SYSTEMD_FILES = [
     "a733-chassis.service",
     "a733-chassis-ws.service",
     "a733-ros-adapter.service",
-    "a733-wifi.service",
+    *WIFI_SYSTEMD_FILES,
     "mediamtx.yml",
     "mediamtx.service",
 ]
@@ -525,7 +530,7 @@ def sync(_: argparse.Namespace) -> set[str]:
         changed_services.add("chassis")
     if any(path.name in ROS_SYSTEMD_FILES for path in systemd_files):
         changed_services.add("ros")
-    if any(path.name == "a733-wifi.service" for path in systemd_files):
+    if any(path.name in WIFI_SYSTEMD_FILES for path in systemd_files):
         changed_services.add("wifi")
     if sync_cvpilot():
         print("= cvpilot files updated", flush=True)
@@ -822,33 +827,9 @@ fi
 
 
 def run_wifi_install(args: argparse.Namespace) -> None:
-    unsupported = 1 if getattr(args, "install_wifi", False) else 0
-    command = rf'''
-set -euo pipefail
-if ! command -v netplan >/dev/null || ! systemctl is-active --quiet systemd-networkd; then
-  echo "Wi-Fi setup requires Netplan and systemd-networkd." >&2
-  exit {unsupported}
-fi
-if ! python3 -c 'import yaml' 2>/dev/null; then
-  apt-get update
-  DEBIAN_FRONTEND=noninteractive apt-get install -y python3-yaml
-fi
-tmp=/etc/systemd/system/a733-wifi.service.tmp.$$
-install -m 0644 /root/systemd/a733-wifi.service "$tmp"
-mv "$tmp" /etc/systemd/system/a733-wifi.service
-systemctl daemon-reload
-systemctl enable a733-wifi.service
-systemctl restart a733-wifi.service
-for _ in $(seq 1 50); do
-  if [ -S /run/a733-wifi/http.sock ]; then
-    echo "a733-wifi.service=active"
-    exit 0
-  fi
-  sleep 0.1
-done
-systemctl --no-pager --full status a733-wifi.service >&2 || true
-exit 1
-'''
+    command = "bash /root/install_wifi.sh"
+    if not getattr(args, "install_wifi", False):
+        command += '; result=$?; [ "$result" -eq 2 ] && exit 0; exit "$result"'
     raw_ssh("bash -lc " + shlex.quote(command))
 
 

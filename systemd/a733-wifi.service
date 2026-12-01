@@ -2,7 +2,7 @@
 Description=A733 Wi-Fi configuration over SSH
 
 [Service]
-ExecStart=/usr/bin/python3 /root/a733_network.py
+ExecStart=/usr/bin/python3 /usr/local/lib/a733-wifi/a733_network.py
 RuntimeDirectory=a733-wifi
 RuntimeDirectoryMode=0700
 UMask=0077

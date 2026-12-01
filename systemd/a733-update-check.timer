@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for pi-tractor application updates
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

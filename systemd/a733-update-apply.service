@@ -1,0 +1,18 @@
+[Unit]
+Description=Apply the staged pi-tractor application update
+After=local-fs.target
+Before=a733-chassis.service a733-chassis-ws.service a733-ros-adapter.service a733-cvpilot.service mediamtx.service a733-wifi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/a733-update/a733_updater.py apply
+StateDirectory=a733-update
+StateDirectoryMode=0700
+UMask=0077
+PrivateNetwork=yes
+TimeoutStartSec=10min
+
+[Install]
+RequiredBy=a733-chassis.service a733-chassis-ws.service a733-ros-adapter.service a733-cvpilot.service mediamtx.service a733-wifi.service
+WantedBy=multi-user.target

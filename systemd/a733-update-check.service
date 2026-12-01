@@ -1,0 +1,15 @@
+[Unit]
+Description=Download the latest pi-tractor application update
+Wants=network-online.target
+After=network-online.target a733-update-apply.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/a733-update/a733_updater.py check
+StateDirectory=a733-update
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+TimeoutStartSec=10min

@@ -60,6 +60,7 @@ SCRIPTS = [
     "irq_bench.py",
     "a733_camera_stream.sh",
     "a733_bev_stream.sh",
+    "a733_ros_adapter.sh",
     "install_camera.sh",
     "install_chassis_service.sh",
 ]
@@ -109,6 +110,12 @@ CHASSIS_ROOT_FILES = {
 CAMERA_SYSTEMD_FILES = {"a733-camera.env", "a733-cvpilot.service", "mediamtx.yml", "mediamtx.service"}
 CHASSIS_SYSTEMD_FILES = {"a733-chassis.service", "a733-chassis-ws.service"}
 ROS_SYSTEMD_FILES = {"a733-ros-adapter.service"}
+CHASSIS_WIRING = {
+    "pwm.steering": {"pin", "channel"},
+    "pwm.motor": {"forward_pin", "reverse_pin", "forward_channel", "reverse_channel"},
+    "encoder": {"a_pin", "b_pin", "power_pin", "a_line", "b_line", "power_line"},
+    "aux": {"button_pin", "button_line", "sensor_pin", "sensor_line"},
+}
 INSTALLED_SERVICE_FILES = {
     "camera": (
         "/etc/mediamtx.yml",
@@ -411,9 +418,10 @@ def merge_ini_values(template: str, board_values: dict[tuple[str, str], str]) ->
             section = text[1:-1].strip()
         if "=" in text and section:
             key = text.split("=", 1)[0].strip()
-            value = board_values.get((section, key))
-            if value is not None:
-                raw = f"{key} = {value}"
+            if key not in CHASSIS_WIRING.get(section, ()):
+                value = board_values.get((section, key))
+                if value is not None:
+                    raw = f"{key} = {value}"
         lines.append(raw)
     return "\n".join(lines) + ("\n" if template.endswith("\n") else "")
 
@@ -439,6 +447,15 @@ def self_check() -> None:
     assert "keep = board" in merged
     assert "new = local" in merged
     assert "old = board" not in merged
+    chassis = (PROJECT_ROOT / "config" / "chassis.ini").read_text(encoding="utf-8")
+    board = ini_values(chassis)
+    original = board.copy()
+    for section, keys in CHASSIS_WIRING.items():
+        for key in keys:
+            board[section, key] = "999"
+    board["drive.pid", "kp"] = "0.23"
+    original["drive.pid", "kp"] = "0.23"
+    assert ini_values(merge_ini_values(chassis, board)) == original
     merged_json = merge_json_template({"_ui": {"a.b": {"type": "number"}}, "a": {"b": 1, "c": 2}}, {"_ui": {}, "a": {"b": 9}})
     assert merged_json["_ui"] == {"a.b": {"type": "number"}}
     assert merged_json["a"] == {"b": 9, "c": 2}
@@ -458,6 +475,8 @@ def sync(_: argparse.Namespace) -> set[str]:
         changed_services.add("camera")
     if any(path.name in CHASSIS_ROOT_FILES for path in root_files):
         changed_services.add("chassis")
+    if any(path.name == "a733_ros_adapter.sh" for path in root_files):
+        changed_services.add("ros")
     remote_exec("sed -i 's/\\r$//' " + " ".join(f"~/{s}" for s in SCRIPTS))
     remote_exec("chmod +x " + " ".join(f"~/{s}" for s in SCRIPTS))
     remote_exec("mkdir -p ~/webui")
@@ -675,7 +694,7 @@ def run_chassis_node(args: argparse.Namespace, *, do_sync: bool) -> None:
         sync(args)
 
     ros_args = build_ros_args(args)
-    node_cmd = "python3 $HOME/a733_chassis_node.py"
+    node_cmd = '"$HOME/a733_ros_adapter.sh"'
     if ros_args:
         node_cmd += " --ros-args " + " ".join(shlex.quote(arg) for arg in ros_args)
 
@@ -685,8 +704,7 @@ def run_chassis_node(args: argparse.Namespace, *, do_sync: bool) -> None:
             'status=$?; [ "$status" -eq 0 ] || [ "$status" -eq 124 ]'
         )
 
-    command = f"source /opt/ros/humble/setup.bash && {node_cmd}"
-    raw_ssh("bash -lc " + shlex.quote(command))
+    raw_ssh("bash -lc " + shlex.quote(node_cmd))
 
 
 def chassis_node(args: argparse.Namespace) -> None:
@@ -774,13 +792,14 @@ def run_chassis_install(_: argparse.Namespace) -> None:
 def run_ros_install(_: argparse.Namespace) -> None:
     command = r'''
 set -euo pipefail
+/root/a733_ros_adapter.sh --check
 mkdir -p /root/.ros/log
 tmp=/etc/systemd/system/a733-ros-adapter.service.tmp.$$
 install -m 0644 /root/systemd/a733-ros-adapter.service "$tmp"
 mv "$tmp" /etc/systemd/system/a733-ros-adapter.service
 systemctl daemon-reload
-systemctl enable --now a733-ros-adapter.service
-if systemctl is-active --quiet a733-ros-adapter.service; then
+systemctl enable a733-ros-adapter.service
+if systemctl restart a733-ros-adapter.service && systemctl is-active --quiet a733-ros-adapter.service; then
   echo "a733-ros-adapter.service=active"
 else
   echo "a733-ros-adapter.service=$(systemctl is-active a733-ros-adapter.service 2>/dev/null || true)" >&2
@@ -818,7 +837,7 @@ def deploy(args: argparse.Namespace) -> None:
 
 def deploy_one(args: argparse.Namespace) -> None:
     require_install_flags(args)
-    if args.uninstall_cvpilot:
+    if getattr(args, "uninstall_cvpilot", False):
         uninstall_cvpilot(args)
         return
     requested = {
@@ -829,10 +848,17 @@ def deploy_one(args: argparse.Namespace) -> None:
         ) if selected
     }
     changed = sync(args)
-    if not requested:
-        changed |= missing_installed_services()
     if requested:
         changed = requested
+    else:
+        changed |= missing_installed_services()
+        if "ros" in changed:
+            ros_ready = remote_exec_text(
+                "/root/a733_ros_adapter.sh --check >/dev/null 2>&1 && echo ready || true",
+                quiet=True,
+            ).strip() == "ready"
+            if not ros_ready:
+                changed.remove("ros")
     if not changed:
         print("= services unchanged; install skipped", flush=True)
         return

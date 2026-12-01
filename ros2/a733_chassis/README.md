@@ -19,6 +19,8 @@ ROS 节点只做两件事：
 
 ## 运行
 
+在 Armbian Ubuntu 26.04 上安装 [ROS 2 Lyrical](https://docs.ros.org/en/lyrical/Get-Started/Installation/Ubuntu-Install-Debs.html) 的 `ros-lyrical-ros-base`，厂商 Jammy 镜像安装 [ROS 2 Humble](https://docs.ros.org/en/humble/Installation/Ubuntu-Install-Debs.html) 的 `ros-humble-ros-base`。板端启动脚本按系统发行版加载 ROS 环境。
+
 先确保底盘服务已经启动：
 
 ```powershell
@@ -73,8 +75,9 @@ a733/target_encoder_rate: std_msgs/msg/Float32
 
 ## 例子
 
+运行下面的命令前，在 Ubuntu 26.04 上执行 `source /opt/ros/lyrical/setup.bash`，Jammy 执行 `source /opt/ros/humble/setup.bash`。
+
 ```bash
-source /opt/ros/humble/setup.bash
 ros2 topic echo /a733/counter/count
 ros2 topic echo /a733/service_state
 ros2 topic pub --once /a733/steering std_msgs/msg/Float32 "{data: 0.0}"

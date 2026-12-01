@@ -2,6 +2,8 @@
 
 A733 真车原型的驾驶软件、板端部署和试车回放。
 
+板端支持 Orange Pi Zero 3W 的 Armbian Ubuntu 26.04 LTS arm64 镜像和厂商 Jammy 镜像。Armbian 使用板卡的 `6.6.98-vendor-sun60iw2` 内核及配套头文件。需要远程组网时，按 [Tailscale 官方 Ubuntu 26.04 安装说明](https://pkgs.tailscale.com/stable/#ubuntu-resolute) 安装并登录。
+
 把 `board_ip.example.py` 复制为 `board_ip.py`，在 `BOARDS` 中填写板子地址。`deploy` 会处理列表中的板子，其他命令默认使用第一台，也可用 `OPI_HOST` 临时指定。板子列表为空时，`deploy` 使用 `OPI_HOST`。SSH 默认使用 OpenSSH 的配置，也可在本机填写 `SSH_KEY` 或通过 `OPI_KEY` 指定密钥文件。
 
 ## 快速开始
@@ -16,8 +18,7 @@ python tools/opi.py chassis-ws-state
 python tools/opi.py camera-status
 ```
 
-`deploy` 会先比较本机和板端文件哈希，只上传变了的文件，并只重装受影响的
-camera/chassis/ros 服务。需要指定某一项重装时加：
+`deploy` 会比较本机和板端文件哈希，只上传变了的文件，并重装受影响的服务。ROS 适配器需要先安装 [ROS 运行环境](ros2/a733_chassis/README.md#运行)。可以指定要重装的服务。
 
 ```powershell
 python tools/opi.py deploy --install-camera
@@ -25,7 +26,7 @@ python tools/opi.py deploy --install-chassis
 python tools/opi.py deploy --install-ros
 ```
 
-部署按本机模板合并 `config/chassis.ini`，保留板端已有的同名标定值，再把合并结果同步到两边。
+部署使用本机 `config/chassis.ini` 的针脚、PWM 通道和 GPIO line。其余同名字段沿用板端的值，合并结果同步到两边。
 底盘的内核参数和 PWM overlay 由板端安装脚本从 `/root/config/chassis.ini` 生成。
 如果 `deploy` 输出 `a733_chassis_pwm_overlay=needs_reboot`，先重启板子，再运行
 `python tools/opi.py deploy --install-chassis`。

@@ -270,7 +270,7 @@ config/chassis.ini
 /root/config/chassis.ini
 ```
 
-`deploy` 会单独同步 `chassis.ini`：本机新就推到板端，板端新就拉回本机；时间一样但内容不同，使用本机文件。WebUI 改的是板端运行配置，下一次 `deploy` 会把较新的板端配置带回本机。
+`deploy` 使用本机 `config/chassis.ini` 定义的针脚、PWM 通道和 GPIO line。其余字段按本机模板保留板端同名的值，合并结果同步到两边。永久改线时，编辑本机配置后再部署。
 
 `config/chassis.ini` 是可编辑配置。板端安装脚本只从这个文件生成内核模块参数和 PWM overlay；WebUI 改的也是板端这份 ini。
 

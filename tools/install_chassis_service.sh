@@ -2,6 +2,19 @@
 set -euo pipefail
 
 config=/root/config/chassis.ini
+boot_env=/boot/orangepiEnv.txt
+if [ -f /etc/armbian-release ]; then
+  boot_env=/boot/armbianEnv.txt
+  if [ ! -f "$boot_env" ]; then
+    echo "missing $boot_env" >&2
+    exit 1
+  fi
+fi
+kernel_release=$(uname -r)
+kernel_dir="/lib/modules/$kernel_release/build"
+if [ ! -f "$kernel_dir/Makefile" ]; then
+  kernel_dir=/root/src/linux-orangepi
+fi
 ws_restart=${A733_WS_RESTART:-1}
 kernel_reload=0
 chassisd_restart=0
@@ -104,6 +117,12 @@ mkdir -p /root/config /root/.cache
 counter_args=$(read_ini_args counter)
 pwm_args=$(read_ini_args pwm)
 
+if ! command -v g++ >/dev/null 2>&1 || ! command -v gcc >/dev/null 2>&1 ||
+   ! command -v make >/dev/null 2>&1 || ! command -v dtc >/dev/null 2>&1; then
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y gcc g++ make device-tree-compiler
+fi
+
 old_chassisd_hash=$(sha /root/src/chassisd/chassisd)
 make -C /root/src/chassisd
 new_chassisd_hash=$(sha /root/src/chassisd/chassisd)
@@ -181,20 +200,20 @@ if [ ! -f /boot/overlay-user/a733-chassis-pwm.dtbo ] || [ "$overlay_changed" = "
   dtc -@ -I dts -O dtb -o /boot/overlay-user/a733-chassis-pwm.dtbo /boot/overlay-user/a733-chassis-pwm.dts
   overlay_changed=1
 fi
-if grep -q '^user_overlays=' /boot/orangepiEnv.txt; then
-  if ! grep -q 'a733-chassis-pwm' /boot/orangepiEnv.txt; then
-    sed -i 's/^user_overlays=.*/& a733-chassis-pwm/' /boot/orangepiEnv.txt
+if grep -q '^user_overlays=' "$boot_env"; then
+  if ! grep -Eq '^user_overlays=([[:blank:]]*[^[:blank:]]+[[:blank:]]+)*[[:blank:]]*a733-chassis-pwm([[:blank:]]|$)' "$boot_env"; then
+    sed -i 's/^user_overlays=.*/& a733-chassis-pwm/' "$boot_env"
     overlay_changed=1
   fi
 else
-  printf '\nuser_overlays=a733-chassis-pwm\n' >>/boot/orangepiEnv.txt
+  printf '\nuser_overlays=a733-chassis-pwm\n' >>"$boot_env"
   overlay_changed=1
 fi
 
-if [ -d /root/src/linux-orangepi ]; then
+if [ -f "$kernel_dir/Makefile" ]; then
   for module in a733_chassis_counter a733_chassis_pwm; do
     module_build_log="/root/.cache/${module}-build.log"
-    if make -C "/root/src/$module" >"$module_build_log" 2>&1; then
+    if make -C "/root/src/$module" "KDIR=$kernel_dir" >"$module_build_log" 2>&1; then
       echo "$module=built"
     else
       cat "$module_build_log" >&2
@@ -202,14 +221,14 @@ if [ -d /root/src/linux-orangepi ]; then
     fi
   done
 elif [ ! -f /root/src/a733_chassis_counter/a733_chassis_counter.ko ] || [ ! -f /root/src/a733_chassis_pwm/a733_chassis_pwm.ko ]; then
-  echo "missing /root/src/linux-orangepi and chassis modules" >&2
+  echo "missing kernel headers for $kernel_release and prebuilt chassis modules" >&2
   exit 1
 fi
 
-mkdir -p /lib/modules/$(uname -r)/extra
+mkdir -p "/lib/modules/$kernel_release/extra"
 for module in a733_chassis_counter a733_chassis_pwm; do
   src="/root/src/$module/$module.ko"
-  dst="/lib/modules/$(uname -r)/extra/$module.ko"
+  dst="/lib/modules/$kernel_release/extra/$module.ko"
   if install_changed "$src" "$dst"; then
     kernel_reload=1
   fi

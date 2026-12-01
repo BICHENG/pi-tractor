@@ -7,7 +7,7 @@ Requires=a733-chassis.service
 WorkingDirectory=/root
 Environment=HOME=/root
 Environment=ROS_LOG_DIR=/root/.ros/log
-ExecStart=/bin/bash -lc 'source /opt/ros/humble/setup.bash && python3 /root/a733_chassis_node.py'
+ExecStart=/root/a733_ros_adapter.sh
 Restart=on-failure
 RestartSec=2
 

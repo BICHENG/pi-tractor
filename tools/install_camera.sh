@@ -20,11 +20,16 @@ apt_install() {
   DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
 }
 
-if ! command -v gst-launch-1.0 >/dev/null 2>&1; then
+if ! command -v gst-launch-1.0 >/dev/null 2>&1 ||
+   ! gst-inspect-1.0 v4l2src >/dev/null 2>&1 ||
+   ! gst-inspect-1.0 h264parse >/dev/null 2>&1; then
   apt_install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
 fi
-if command -v gst-inspect-1.0 >/dev/null 2>&1 && ! gst-inspect-1.0 rtspclientsink >/dev/null 2>&1; then
+if ! gst-inspect-1.0 rtspclientsink >/dev/null 2>&1; then
   apt_install gstreamer1.0-rtsp
+fi
+if ! command -v v4l2-ctl >/dev/null 2>&1; then
+  apt_install v4l-utils
 fi
 if ! command -v gpioset >/dev/null 2>&1; then
   apt_install gpiod
@@ -41,7 +46,8 @@ then
 fi
 
 install_aw_omx_encoder() {
-  if gst-inspect-1.0 omxh264videoenc >/dev/null 2>&1; then
+  if gst-inspect-1.0 omxh264videoenc >/dev/null 2>&1 &&
+     gst-inspect-1.0 omxmjpegvideodec >/dev/null 2>&1; then
     return
   fi
   mkdir -p "$aw_omx_dir"
@@ -102,6 +108,12 @@ install_file() {
 }
 
 install_aw_omx_encoder
+for element in omxh264videoenc omxmjpegvideodec; do
+  if ! gst-inspect-1.0 "$element" >/dev/null 2>&1; then
+    echo "missing Allwinner GStreamer element $element" >&2
+    exit 1
+  fi
+done
 quiet_cedarc_logs
 
 if [[ ! "$camera_device" =~ ^/dev/[A-Za-z0-9_.:/-]+$ ]]; then

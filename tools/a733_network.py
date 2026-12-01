@@ -161,6 +161,7 @@ def status(root: Path) -> dict:
 
 def nearby() -> list[dict]:
     try:
+        command("ip", "link", "set", "dev", INTERFACE, "up")
         scan = command("iw", "dev", INTERFACE, "scan")
     except (OSError, subprocess.SubprocessError):
         raise WifiError("当前无法扫描。可以手动输入网络名称。") from None

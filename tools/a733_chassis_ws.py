@@ -18,8 +18,10 @@ DEFAULT_SOCKET = Path("/run/a733-chassis.sock")
 DEFAULT_STATIC = Path("/root/webui")
 DEFAULT_CONFIG = Path("/root/config/chassis.ini")
 DEFAULT_CAMERA_ENV = Path("/etc/a733-camera.env")
+DISCOVERY_ORIGIN = "https://bicheng.github.io"
 HTTP_REASONS = {
     200: "OK",
+    204: "No Content",
     404: "Not Found",
     405: "Method Not Allowed",
 }
@@ -338,13 +340,15 @@ class WebSocketServer:
         with conn:
             request = conn.recv(4096).decode("utf-8", "replace")
             method, target = request_target(request)
-            key = ""
-            for line in request.splitlines():
-                if line.lower().startswith("sec-websocket-key:"):
-                    key = line.split(":", 1)[1].strip()
+            headers = {}
+            for line in request.splitlines()[1:]:
+                if not line:
                     break
+                name, _, value = line.partition(":")
+                headers.setdefault(name.lower(), value.strip())
+            key = headers.get("sec-websocket-key")
             if not key:
-                self._serve_http(conn, method, target)
+                self._serve_http(conn, method, target, headers)
                 return
             if target != "/ws":
                 conn.sendall(http_response(404, b"not found\n"))
@@ -369,7 +373,20 @@ class WebSocketServer:
             finally:
                 self._release_control(client_id)
 
-    def _serve_http(self, conn: socket.socket, method: str, target: str) -> None:
+    def _serve_http(self, conn: socket.socket, method: str, target: str, headers: dict[str, str]) -> None:
+        if target == "/discover":
+            cors = (f"Access-Control-Allow-Origin: {DISCOVERY_ORIGIN}\r\n"
+                    "Vary: Origin\r\n") if headers.get("origin") == DISCOVERY_ORIGIN else ""
+            if method == "OPTIONS" and cors and headers.get("access-control-request-method") == "GET":
+                conn.sendall(http_response(204, b"", extra_headers=(
+                    cors + "Access-Control-Allow-Methods: GET\r\n"
+                    "Access-Control-Allow-Private-Network: true\r\n"
+                )))
+                return
+            if method in ("GET", "HEAD"):
+                body = json.dumps({"project": "pi-tractor", "hostname": socket.gethostname()}).encode()
+                conn.sendall(http_response(200, body, "application/json; charset=utf-8", method=method, extra_headers=cors))
+                return
         if method not in ("GET", "HEAD"):
             conn.sendall(http_response(405, b"method not allowed\n", method=method))
             return
@@ -525,12 +542,14 @@ class WebSocketServer:
         conn.sendall(header + data)
 
 
-def http_response(status: int, body: bytes, content_type: str = "text/plain; charset=utf-8", *, method: str = "GET") -> bytes:
+def http_response(status: int, body: bytes, content_type: str = "text/plain; charset=utf-8", *,
+                  method: str = "GET", extra_headers: str = "") -> bytes:
     head = (
         f"HTTP/1.1 {status} {HTTP_REASONS.get(status, 'Status')}\r\n"
         f"Content-Type: {content_type}\r\n"
         f"Content-Length: {len(body)}\r\n"
         "Cache-Control: no-store\r\n"
+        f"{extra_headers}"
         "Connection: close\r\n\r\n"
     ).encode("ascii")
     return head if method == "HEAD" else head + body

@@ -1,0 +1,12 @@
+g++
+gstreamer1.0-tools
+gstreamer1.0-plugins-bad
+gstreamer1.0-rtsp
+v4l-utils
+python3-opencv
+python3-numpy
+python3-yaml
+iw
+hostapd
+dnsmasq-base
+nftables

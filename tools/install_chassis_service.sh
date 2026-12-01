@@ -10,7 +10,7 @@ if [ -f /etc/armbian-release ]; then
     exit 1
   fi
 fi
-kernel_release=$(uname -r)
+kernel_release=${A733_IMAGE_KERNEL_RELEASE:-$(uname -r)}
 kernel_dir="/lib/modules/$kernel_release/build"
 if [ ! -f "$kernel_dir/Makefile" ]; then
   kernel_dir=/root/src/linux-orangepi
@@ -234,7 +234,7 @@ for module in a733_chassis_counter a733_chassis_pwm; do
   fi
 done
 if [ "$kernel_reload" = "1" ]; then
-  depmod -a
+  depmod -a "$kernel_release"
 fi
 
 tmp_modprobe=$(mktemp)
@@ -264,6 +264,9 @@ for unit in a733-chassis.service a733-chassis-ws.service; do
     [ "$unit" = "a733-chassis.service" ] && chassisd_restart=1
   fi
 done
+if [ "${A733_IMAGE_BUILD:-0}" = 1 ]; then
+  exit 0
+fi
 if [ "$daemon_reload" = "1" ]; then
   systemctl daemon-reload
 fi

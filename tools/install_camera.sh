@@ -152,6 +152,10 @@ if [ -n "$camera_controls" ]; then
 fi
 mv "$camera_env_tmp" /etc/a733-camera.env
 
+if [ "${A733_IMAGE_BUILD:-0}" = 1 ]; then
+  exit 0
+fi
+
 systemctl daemon-reload
 systemctl enable mediamtx.service
 systemctl enable a733-cvpilot.service

@@ -133,3 +133,11 @@ python tools/opi.py camera-status
 改接线、GPIO、PWM、encoder，先看 [底盘接线和硬件检查](docs/chassis-hardware-gpio.md)。
 改驾驶、PID、ROS，先看 [底盘使用说明](docs/chassis-subsystem.md)。
 改相机、WebRTC、RTSP、算法帧，先看 [板端相机和视频](docs/vision-subsystem.md)。
+
+## 发布和升级 Orange Pi
+
+在 GitHub 的 **Actions → Publish latest Orange Pi release** 选择分支并点击 **Run workflow**。项目使用一个滚动的 [`latest` Release](https://github.com/BICHENG/pi-tractor/releases/tag/latest)，附带应用更新包、安装镜像和 SHA-256 校验文件。首次发布和板端运行环境有变化时会构建新镜像。勾选 `rebuild_image` 可以主动重做镜像。
+
+镜像基于 Orange Pi Zero 3W 的 Armbian Ubuntu 26.04 LTS，预装本次提交的底盘、视频和 Wi‑Fi 配网功能。首次配网时插入支持 AP 模式的 USB 无线网卡。
+
+使用项目镜像的板子每小时检查一次发布。下载通过校验后，应用在下次开机的服务启动前更新。Wi‑Fi、底盘标定、视频配置和录像留在原处。板级驱动、运行环境或配置结构变化需要新镜像。用 `journalctl -u a733-update-check -u a733-update-apply` 查看检查和安装记录。

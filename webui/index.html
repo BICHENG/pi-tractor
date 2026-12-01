@@ -246,7 +246,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
 <section id="debugSteeringPanel" class="debug-panel">
   <h2>转向</h2>
   <div class="form">
-    <label class="name" for="steeringTest">测试值</label><input id="steeringTest" type="number" value="0" min="-1" max="1" step="0.001" oninput="clearSteeringTrial()">
+    <label class="name" for="steeringTest">测试值</label><input id="steeringTest" type="number" value="0" min="-1" max="1" step="0.001">
     <button onclick="testSteering()">应用转向</button>
     <button onclick="send({steering:0})">回中</button>
   </div>
@@ -258,12 +258,12 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
     <button onclick="copyConfigInputs(steeringInputs)">读取当前</button>
     <button onclick="saveInputs(steeringInputs)">保存转向</button>
   </div>
-  <div class="row">
-    <button id="previewSteeringCenter" onclick="previewSteeringCenter()" disabled>试调中位</button>
-    <span id="steeringCenterCurrent" class="pill">中位未读取</span>
-    <span id="steeringCenterTrial" class="pill" role="status">前轮架空后试调，车轮对正后保存。</span>
-    <button id="saveSteeringCenter" onclick="saveSteeringCenter()" disabled>保存为中位</button>
-  </div>
+  <form class="form" id="steeringCenterForm">
+    <label class="name" for="steeringCenterUs">中位脉宽（µs）</label><input id="steeringCenterUs" type="number" step="1" inputmode="numeric" required disabled>
+    <button id="saveSteeringCenter" type="submit" disabled>保存中位</button>
+    <button id="previewSteeringCenter" type="button" title="按上方测试值短暂转向，并将实测脉宽填入中位输入框" disabled>试调中位</button>
+    <span id="steeringCenterStatus" role="status"></span>
+  </form>
 </section>
 
 <section id="debugAdvancedPanel" class="debug-panel">
@@ -300,7 +300,6 @@ let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
 let activeTestStop = null;
-let steeringTrialUs = null;
 const manualPriority = 100, testPriority = 200;
 const deadbandRateThreshold = 50;
 const lastDeadband = {};
@@ -1067,16 +1066,19 @@ function testSteering(){
   if(!ensureControl()) return;
   send({steering:clamp($("steeringTest").value,-1,1)});
 }
-function renderSteeringCalibration(){
-  const center = configItem("pwm.steering", "center_us");
-  text("steeringCenterCurrent", center ? `已保存中位 ${Number(center.value)} µs` : "中位未读取");
-  $("previewSteeringCenter").disabled = scanActive || !center?.writable;
-  $("saveSteeringCenter").disabled = scanActive || !center?.writable || steeringTrialUs === null;
-}
-function clearSteeringTrial(){
-  steeringTrialUs = null;
-  text("steeringCenterTrial", "前轮架空后试调，车轮对正后保存。");
-  renderSteeringCalibration();
+function renderSteeringCalibration(loadValue=false){
+  const input = $("steeringCenterUs");
+  const section = "pwm.steering";
+  const center = configItem(section, "center_us");
+  if(loadValue){
+    input.value = center ? Number(center.value) : "";
+    const min = Number(configItem(section, "min_us")?.value);
+    const max = Number(configItem(section, "max_us")?.value);
+    input.min = Number.isFinite(min) ? Math.trunc(min) + 1 : "";
+    input.max = Number.isFinite(max) ? Math.trunc(max) - 1 : "";
+  }
+  const disabled = scanActive || !center?.writable;
+  input.disabled = $("saveSteeringCenter").disabled = $("previewSteeringCenter").disabled = disabled;
 }
 async function withSteeringCalibration(work){
   if(scanActive) return null;
@@ -1084,54 +1086,61 @@ async function withSteeringCalibration(work){
   scanActive = true;
   toggleScan(true);
   try{
-    return await withTestControl(ask => work(ask, token), {steering_calibration_claim:true});
+    const reply = await withTestControl(ask => work(ask, token), {steering_calibration_claim:true});
+    return token === scanSerial ? reply : null;
   }finally{
     if(token === scanSerial){scanActive = false; toggleScan(false)}
   }
 }
 function steeringCalibrationError(reply){
   return ({
-    steering_calibration_requires_stationary_chassis:"等车停稳后再校准。",
-    steering_calibration_requires_test_control:"测试控制权已释放，请重新试调。",
-    steering_center_outside_pulse_range:"试调脉宽超出当前舵机范围。",
-  })[reply?.error] || reply?.error || "试调已结束。";
+    steering_calibration_requires_stationary_chassis:"停车后再试调或保存。",
+    steering_calibration_requires_test_control:"控制权已释放，请重试。",
+    steering_center_outside_pulse_range:"脉宽超出当前舵机范围。",
+    ws_not_ready:"连接板子后再保存。",
+    ws_closed:"板端连接中断，请检查当前中位。",
+  })[reply?.error] || reply?.error || "操作已结束。";
 }
 async function previewSteeringCenter(){
-  if(scanActive) return;
-  clearSteeringTrial();
+  if($("previewSteeringCenter").disabled) return;
   const steering = clamp($("steeringTest").value, -1, 1);
-  text("steeringCenterTrial", "正在试调，请观察前轮。");
-  const result = await withSteeringCalibration(async (ask, token) => {
+  text("steeringCenterStatus", "正在试调，请观察前轮。");
+  const reply = await withSteeringCalibration(async (ask, token) => {
     const until = performance.now() + 1600;
-    let reply;
+    let result;
     do{
       if(token !== scanSerial) return null;
-      reply = await ask({steering, motor_pwm:0});
-      if(reply.status !== "ok" || !Number(reply.control_owner)) return {error:reply.error || "steering_calibration_requires_test_control"};
+      result = await ask({steering, motor_pwm:0});
+      if(result.status !== "ok" || !Number(result.control_owner)){
+        return {error:result.error || "steering_calibration_requires_test_control"};
+      }
       await sleep(25);
     }while(performance.now() < until);
-    return token === scanSerial ? reply : null;
+    return result;
   });
-  if(result?.status === "ok" && Number.isInteger(result.servo_us) && result.servo_us > 0 && Number(result.servo_enable)){
-    steeringTrialUs = result.servo_us;
-    text("steeringCenterTrial", `试调输出 ${steeringTrialUs} µs`);
+  if(reply?.status === "ok" && Number.isInteger(reply.servo_us) && reply.servo_us > 0 && Number(reply.servo_enable)){
+    $("steeringCenterUs").value = reply.servo_us;
+    text("steeringCenterStatus", `试调 ${reply.servo_us} µs，尚未保存。`);
   }else{
-    text("steeringCenterTrial", steeringCalibrationError(result));
+    text("steeringCenterStatus", steeringCalibrationError(reply));
   }
-  renderSteeringCalibration();
 }
 async function saveSteeringCenter(){
-  if(scanActive || steeringTrialUs === null) return;
-  const changes = [{section:"pwm.steering", key:"center_us", value:steeringTrialUs}];
-  const reply = await withSteeringCalibration((ask, token) => token === scanSerial ? saveConfig(changes, ask) : null);
+  const input = $("steeringCenterUs");
+  if(input.disabled || !input.reportValidity()) return;
+  const value = input.valueAsNumber;
+  const changes = [{section:"pwm.steering", key:"center_us", value}];
+  text("steeringCenterStatus", "正在保存中位…");
+  const reply = await withSteeringCalibration((ask, token) =>
+    token === scanSerial ? saveConfig(changes, ask, {confirmReload:false}) : null
+  );
   if(reply?.status === "ok"){
-    steeringTrialUs = null;
     $("steeringTest").value = 0;
-    text("steeringCenterTrial", reply.apply?.includes("reboot") ? "已保存，重启后生效。" : "新中位已生效。");
-  }else if(reply){
-    text("steeringCenterTrial", steeringCalibrationError(reply));
+    const applied = reply.apply?.includes("reboot") ? "重启后生效" : "已生效";
+    text("steeringCenterStatus", `已保存 ${value} µs，${applied}。`);
+  }else{
+    text("steeringCenterStatus", steeringCalibrationError(reply));
   }
-  renderSteeringCalibration();
 }
 function applyText(value){
   return ({
@@ -1154,13 +1163,13 @@ function needsConfirm(changes){
 function renderConfig(){
   $("configStatus").textContent = configEntries.length ? `配置 ${configEntries.length} 项` : "配置未读取";
   renderAdvancedConfig();
-  renderSteeringCalibration();
+  renderSteeringCalibration(true);
 }
 function renderAdvancedConfig(){
   renderTabbedFields("advancedConfigPanels", advancedGroups);
 }
-async function saveConfig(changes, ask=request){
-  if(needsConfirm(changes) && !confirm("这次保存会重载内核或要求重启，底盘服务会短暂断开。继续？")) return null;
+async function saveConfig(changes, ask=request, {confirmReload=true}={}){
+  if(confirmReload && needsConfirm(changes) && !confirm("这次保存会重载内核或要求重启，底盘服务会短暂断开。继续？")) return null;
   const reply = await ask({config_save:changes});
   if(reply.status !== "ok"){line(reply.error || "保存失败"); return reply}
   configEntries = reply.config || [];
@@ -1213,6 +1222,12 @@ renderAdvancedConfig();
 renderKeys();
 driveInputs.forEach(([id])=>$(id).addEventListener("input", refreshParamButtons));
 ["driveSlider","maxRate","maxPwm"].forEach(id=>$(id).addEventListener("input", updateDriveControl));
+$("steeringCenterUs").addEventListener("input", () => text("steeringCenterStatus", ""));
+$("previewSteeringCenter").addEventListener("click", previewSteeringCenter);
+$("steeringCenterForm").addEventListener("submit", event => {
+  event.preventDefault();
+  saveSteeringCenter();
+});
 connect();
 connectCvOverlay();
 setInterval(tick,20);

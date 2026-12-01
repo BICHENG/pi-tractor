@@ -6,7 +6,6 @@ on:
     paths:
       - .github/workflows/pages.yml
       - docs/board-finder/**
-      - tools/find_board.py
   workflow_dispatch:
 
 permissions:
@@ -29,14 +28,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/configure-pages@983d7736d9b0ae728b81ab479565c72886d7745b # v5
-      - name: Package the finder
-        run: |
-          mkdir -p site
-          cp docs/board-finder/index.html site/
-          python3 -m zipfile -c site/board-finder.zip \
-            tools/find_board.py docs/board-finder/index.html docs/board-finder/start-windows.cmd
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
-          path: site
+          path: docs/board-finder
       - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
         id: deploy

@@ -8,9 +8,9 @@ A733 真车原型的驾驶软件、板端部署和试车回放。
 
 ## 在局域网里找板子
 
-让电脑和板子连到同一个局域网。在 [局域网找板子](https://bicheng.github.io/pi-tractor/) 下载并解压工具，双击 `start-windows.cmd`。电脑需要 Python 3。工具会打开本机搜索页，也可以回到 GitHub Pages 点击 **开始搜索**。浏览器询问时，允许访问本机网络。
+让电脑和板子连到同一个局域网，用新版 Chrome 或 Edge 打开 [局域网找板子](https://bicheng.github.io/pi-tractor/)。填电脑或板子的局域网 IPv4 地址，也可以填网段，例如 `192.168.1.0/24`。点击 **开始搜索**，浏览器询问时允许访问本地网络。找到后，点击 **打开控制页**。网页直接访问板子的 Pi Tractor 识别接口，搜索地址和结果留在本机。
 
-在 Windows 或 Linux 的仓库目录也可以运行 `python tools/find_board.py`。加 `--web` 可打开本机搜索页。搜索会标出 Pi Tractor 控制页。刚刷机的板子可能只响应 SSH，可以填上次的 IP，或者用已知的网卡 MAC 核对结果。搜索和结果都留在本机。
+刚刷机、只开 SSH 的板子，可在 Windows 或 Linux 的仓库目录运行 `python tools/find_board.py`。已知上次的 IP 或网卡 MAC 时，可用 `--ip` 或 `--mac` 核对结果。
 
 ## 快速开始
 

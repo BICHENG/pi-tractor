@@ -6,6 +6,12 @@ A733 真车原型的驾驶软件、板端部署和试车回放。
 
 把 `board_ip.example.py` 复制为 `board_ip.py`，在 `BOARDS` 中填写板子地址。`deploy` 会处理列表中的板子，其他命令默认使用第一台，也可用 `OPI_HOST` 临时指定。板子列表为空时，`deploy` 使用 `OPI_HOST`。SSH 默认使用 OpenSSH 的配置，也可在本机填写 `SSH_KEY` 或通过 `OPI_KEY` 指定密钥文件。
 
+## 在局域网里找板子
+
+让电脑和板子连到同一个局域网。在 [局域网找板子](https://bicheng.github.io/pi-tractor/) 下载并解压工具，双击 `start-windows.cmd`。电脑需要 Python 3。工具会打开本机搜索页，也可以回到 GitHub Pages 点击 **开始搜索**。浏览器询问时，允许访问本机网络。
+
+在 Windows 或 Linux 的仓库目录也可以运行 `python tools/find_board.py`。加 `--web` 可打开本机搜索页。搜索会标出 Pi Tractor 控制页。刚刷机的板子可能只响应 SSH，可以填上次的 IP，或者用已知的网卡 MAC 核对结果。搜索和结果都留在本机。
+
 ## 快速开始
 
 板子刚上电或刚恢复网络时，先在仓库目录按这个顺序确认：

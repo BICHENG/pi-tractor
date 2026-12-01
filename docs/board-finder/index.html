@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="description" content="在同一个局域网里查找 Pi Tractor 和刚开机的 Orange Pi。">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:18766; base-uri 'none'; form-action 'none'">
+<title>局域网找板子 · Pi Tractor</title>
+<style>
+  :root { color: #122820; background: #f4f6f2; font: 16px/1.6 system-ui, "Microsoft YaHei UI", sans-serif; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  header { border-bottom: 1px solid #d8e1d8; }
+  .bar, main { max-width: 54rem; margin: auto; padding-inline: clamp(1.1rem, 4vw, 2rem); }
+  .bar { min-height: 3.8rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+  .brand { font-weight: 750; }
+  a { color: #196344; text-underline-offset: .2em; }
+  main { padding-block: clamp(2rem, 6vw, 4.5rem); }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(2rem, 6vw, 3.25rem); line-height: 1.15; letter-spacing: -.035em; }
+  .lede { color: #42584c; margin: .85rem 0 1.9rem; }
+  .panel { background: #fff; border: 1px solid #d8e1d8; border-radius: .85rem; padding: clamp(1rem, 4vw, 1.55rem); }
+  .fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+  label { display: grid; gap: .35rem; font-size: .9rem; font-weight: 650; }
+  .optional { color: #53665b; font-weight: 400; }
+  input, button { font: inherit; }
+  input { min-height: 2.7rem; width: 100%; padding: .45rem .65rem; border: 1px solid #b6c5ba; border-radius: .5rem; color: inherit; }
+  .actions { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem 1rem; margin-top: 1.15rem; }
+  button { min-height: 2.75rem; border: 0; border-radius: .52rem; padding: .45rem 1.05rem; background: #176743; color: #fff; font-weight: 650; cursor: pointer; }
+  button:hover { background: #105236; }
+  button:disabled { background: #50665a; cursor: wait; }
+  :focus-visible { outline: 3px solid #297955; outline-offset: 3px; }
+  .help, .meta, .context { font-size: .875rem; color: #52665a; }
+  .help { margin-top: .7rem; }
+  #status { margin-block: 1.4rem .65rem; overflow-wrap: anywhere; }
+  #status[data-error] { color: #8f301e; }
+  #results { margin-top: .9rem; }
+  h2 { font-size: 1.15rem; }
+  ul { list-style: none; padding: 0; margin: .6rem 0 0; border-top: 1px solid #d8e1d8; }
+  li { border-bottom: 1px solid #d8e1d8; padding: .85rem 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .45rem 1rem; }
+  .address { font: 650 1.05rem ui-monospace, Consolas, monospace; margin-right: .55rem; }
+  .kind { color: #52665a; font-size: .85rem; }
+  .kind[data-found] { color: #176743; font-weight: 650; }
+  .meta { margin-top: .2rem; overflow-wrap: anywhere; }
+  @media (max-width: 35rem) { .fields { grid-template-columns: 1fr; gap: .7rem; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <span class="brand">Pi Tractor</span>
+    <a href="https://github.com/BICHENG/pi-tractor">项目仓库</a>
+  </div>
+</header>
+<main>
+  <h1>局域网找板子</h1>
+  <p class="lede">让电脑和 Orange Pi 接入同一个局域网，再开始搜索。</p>
+  <form class="panel" id="finder">
+    <div class="fields">
+      <label><span>上次的 IP <span class="optional">选填</span></span><input id="ip" placeholder="192.168.1.10" inputmode="decimal" maxlength="15" autocomplete="off" spellcheck="false"></label>
+      <label><span>板子的 MAC <span class="optional">选填</span></span><input id="mac" placeholder="aa:bb:cc:dd:ee:ff" maxlength="17" autocomplete="off" spellcheck="false"></label>
+    </div>
+    <div class="actions">
+      <button type="submit" id="search">开始搜索</button>
+      <a id="download" href="board-finder.zip" download>下载 Windows 搜索工具</a>
+    </div>
+    <p id="setup" class="help">首次使用时下载并解压工具，双击 <code>start-windows.cmd</code>。需要 Python 3。</p>
+  </form>
+  <p id="status" role="status" aria-live="polite"></p>
+  <section id="results" aria-labelledby="result-title" hidden>
+    <h2 id="result-title">搜索结果</h2>
+    <p class="context" id="subnets"></p>
+    <ul id="devices"></ul>
+  </section>
+</main>
+<script>
+  const localUrl = 'http://127.0.0.1:18766';
+  const local = location.origin === localUrl;
+  const form = document.querySelector('#finder');
+  const search = document.querySelector('#search');
+  const status = document.querySelector('#status');
+  const results = document.querySelector('#results');
+  const devices = document.querySelector('#devices');
+  const ip = document.querySelector('#ip');
+  const mac = document.querySelector('#mac');
+  const safeIp = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  document.querySelector('#download').hidden = local;
+  document.querySelector('#setup').hidden = local;
+
+  function row(device) {
+    const item = document.createElement('li');
+    const about = document.createElement('div');
+    const address = document.createElement('span');
+    address.className = 'address';
+    address.textContent = device.ip;
+    const kind = document.createElement('span');
+    kind.className = 'kind';
+    if (device.webui || device.known) kind.dataset.found = '';
+    kind.textContent = device.webui ? 'Pi Tractor 控制页' : device.known ? '已知板子 · SSH 在线' : 'SSH 在线 · 待核对';
+    if (device.previous) kind.append(' · 上次的 IP');
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = [device.mac, device.ssh].filter(Boolean).join(' · ');
+    about.append(address, kind, meta);
+    item.append(about);
+    if (device.webui && safeIp.test(device.ip)) {
+      const link = document.createElement('a');
+      link.href = `http://${device.ip}:8766/`;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = '打开控制页';
+      item.append(link);
+    }
+    return item;
+  }
+
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    search.disabled = true;
+    results.hidden = true;
+    delete status.dataset.error;
+    status.textContent = '正在搜索局域网…';
+    try {
+      const response = await fetch(`${localUrl}/scan`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: ip.value.trim(), mac: mac.value.trim() }),
+        signal: AbortSignal.timeout(28000),
+      });
+      const report = await response.json();
+      if (!response.ok) {
+        const errors = {
+          input: '请填写本机网段内的板子 IP 和有效的 MAC 地址，也可留空。',
+          busy: '搜索已经在运行。等它结束后再试。',
+          network: '没找到可搜索的局域网。确认电脑已连上板子所在的网络。',
+        };
+        status.dataset.error = '';
+        status.textContent = errors[report.error] || '搜索失败。重新启动本机搜索工具后再试。';
+        return;
+      }
+      const confirmed = report.devices.filter(device => device.webui || device.known).length;
+      const candidates = report.devices.length - confirmed;
+      status.textContent = report.devices.length
+        ? [confirmed && `找到 ${confirmed} 台板子`, candidates && `${candidates} 台 SSH 设备待核对`].filter(Boolean).join('，') + '。'
+        : '没有找到板子。确认板子已开机并接入同一个网络。';
+      document.querySelector('#subnets').textContent = `${report.networks.join('、')} · 检查 ${report.count} 个地址`;
+      devices.replaceChildren(...report.devices.map(row));
+      results.hidden = false;
+    } catch (error) {
+      status.dataset.error = '';
+      status.textContent = error.name === 'TimeoutError' ? '搜索超时。确认网络连接后再试。'
+        : local ? '搜索工具已断开。重新运行 start-windows.cmd。'
+          : '连不到本机搜索工具。先运行 start-windows.cmd，再用自动打开的本机页面搜索。';
+    } finally {
+      search.disabled = false;
+    }
+  });
+
+  if (local) form.requestSubmit();
+</script>
+</body>
+</html>

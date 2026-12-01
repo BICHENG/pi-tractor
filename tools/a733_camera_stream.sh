@@ -57,21 +57,27 @@ write_state() {
 STATE
 }
 
+preview_encoder=(
+  ! videoflip video-direction=90r
+  ! video/x-raw,format=YV12,width="$height",height="$width"
+  ! identity drop-allocation=true
+  ! "$gst_encoder" target-bitrate=2000000 control-rate=constant periodicity-idr="$camera_fps" interval-intraframes="$camera_fps"
+  ! h264parse config-interval=1
+)
+
 gst_cmd=(
   gst-launch-1.0 -q -e
   v4l2src device="$camera_device" io-mode=mmap num-buffers=30
   ! image/jpeg,width="$width",height="$height",framerate="$camera_fps/1"
   ! omxmjpegvideodec
   ! video/x-raw,format=YV12,width="$width",height="$height",framerate="$camera_fps/1"
-  ! identity drop-allocation=true
-  ! "$gst_encoder" target-bitrate=2000000 control-rate=constant periodicity-idr="$camera_fps" interval-intraframes="$camera_fps"
-  ! h264parse config-interval=1
+  "${preview_encoder[@]}"
   ! fakesink
 )
 
 if [ -n "$gst_encoder" ] && "${gst_cmd[@]}" >"$preflight_log_dir/gstreamer.log" 2>&1; then
   if [ "$mode" = "--preflight" ]; then
-    echo "camera_pipeline=gstreamer decoder=omxmjpegvideodec encoder=$gst_encoder raw=YV12"
+    echo "camera_pipeline=gstreamer decoder=omxmjpegvideodec encoder=$gst_encoder raw=YV12 preview=${height}x${width} rotation=clockwise90"
     exit 0
   fi
   rm -rf "$state_dir"
@@ -86,9 +92,7 @@ if [ -n "$gst_encoder" ] && "${gst_cmd[@]}" >"$preflight_log_dir/gstreamer.log" 
     t. ! queue leaky=downstream max-size-buffers=1 \
        ! multifilesink location="$state_dir/frame-%05d.yv12" max-files=2 sync=false \
     t. ! queue leaky=downstream max-size-buffers=1 \
-       ! identity drop-allocation=true \
-       ! "$gst_encoder" target-bitrate=2000000 control-rate=constant periodicity-idr="$camera_fps" interval-intraframes="$camera_fps" \
-       ! h264parse config-interval=1 \
+       "${preview_encoder[@]}" \
        ! rtspclientsink location=rtsp://127.0.0.1:8554/camera protocols=tcp
 fi
 

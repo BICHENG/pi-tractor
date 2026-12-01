@@ -82,10 +82,11 @@ tools/a733_camera_stream.sh
 默认链路：
 
 ```text
-USB MJPG -> omxmjpegvideodec -> YV12 -> tee -> 帧文件 + omxh264videoenc -> RTSP -> MediaMTX -> WebRTC/RTSP
+USB MJPG -> omxmjpegvideodec -> YV12 -> tee -> 帧文件供 BEV 读取
+                                         -> videoflip (90° 顺时针) -> omxh264videoenc -> MediaMTX -> WebRTC/RTSP
 ```
 
-`omxmjpegvideodec` 和 `omxh264videoenc` 是当前板端优先使用的硬件解码和硬件 H.264 编码组件。解码后的 YV12 写入帧文件，同时通过独立的单帧队列送入 H.264 编码。预览编码积压时，队列用新帧替换等待中的旧帧。服务启动时会检查编码器；不可用时安装或状态检查会报错。
+`omxmjpegvideodec` 和 `omxh264videoenc` 分别负责硬件解码和 H.264 编码。BEV 按相机原始尺寸读取 YV12 帧文件，沿用相应的标定坐标。发布分支使用 `videoflip` 顺时针旋转 90° 后再编码，默认 `640x480` 采集对应 `480x640` 的 WebRTC 和 RTSP 预览。编码积压时，单帧队列用新帧替换等待中的旧帧。服务启动时会检查预览管线。
 
 发布对象：
 

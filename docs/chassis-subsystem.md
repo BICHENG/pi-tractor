@@ -167,10 +167,10 @@ zero_odom
 目标 cnt/s - 实测 cnt/s
 ```
 
-`chassisd` 每个服务周期读取编码器 `count`，用本周期计数差计算 `measured_encoder_rate`：
+`chassisd` 每个服务周期读取编码器 `count`，按两次采样的实际单调时钟间隔计算 `measured_encoder_rate`。
 
 ```text
-measured_encoder_rate = (count_now - count_prev) * service.hz
+measured_encoder_rate = (count_now - count_prev) / elapsed_seconds
 ```
 
 默认 `service.hz = 50`，所以 `count`、实测 `cnt/s`、PID 和 WebUI 状态请求都按 50 Hz 走。这里不做滑动平均，页面看到的是 MCU 主循环风格的原始速度值。

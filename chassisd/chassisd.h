@@ -97,8 +97,7 @@ private:
     double store_loop_snapshot(
         const CounterSnapshot& counter,
         long long loop_us,
-        std::chrono::steady_clock::time_point tick_start,
-        double service_hz);
+        std::chrono::steady_clock::time_point tick_start);
     ChassisConfig config_snapshot() const;
     bool beep_active() const;
     void start_beep(int duration_ms, int pwm);

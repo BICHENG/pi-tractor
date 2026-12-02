@@ -412,7 +412,7 @@ void ChassisDaemon::run_loop()
             sample_aux(config, tick_start);
             const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - tick_start);
-            measured_rate = store_loop_snapshot(snapshot, elapsed.count(), tick_start, config.service_hz);
+            measured_rate = store_loop_snapshot(snapshot, elapsed.count(), tick_start);
         }
         advance_outputs(config, service_tick, measured_rate);
         const auto now = std::chrono::steady_clock::now();
@@ -524,8 +524,7 @@ void ChassisDaemon::close_aux_gpio()
 double ChassisDaemon::store_loop_snapshot(
     const CounterSnapshot& counter,
     long long loop_us,
-    std::chrono::steady_clock::time_point tick_start,
-    double service_hz)
+    std::chrono::steady_clock::time_point tick_start)
 {
     std::lock_guard<std::mutex> lock(runtime_mutex_);
     if (last_loop_tick_.time_since_epoch().count() > 0) {
@@ -533,11 +532,9 @@ double ChassisDaemon::store_loop_snapshot(
             tick_start - last_loop_tick_).count();
         if (delta_ns > 0) {
             loop_hz_ = 1'000'000'000.0 / static_cast<double>(delta_ns);
+            const long long count_delta = counter.count - last_rate_count_;
+            measured_encoder_rate_ = static_cast<double>(count_delta) * loop_hz_;
         }
-    }
-    if (last_loop_tick_.time_since_epoch().count() > 0) {
-        const long long count_delta = counter.count - last_rate_count_;
-        measured_encoder_rate_ = static_cast<double>(count_delta) * service_hz;
     }
     counter_ = counter;
     last_rate_count_ = counter.count;

@@ -608,6 +608,7 @@ std::string ChassisDaemon::apply_drive(
                     write_pwm_locked(PwmOutput::motor, raw);
                 }
                 motor_command_at_ = std::abs(target) < 1.0 ? std::nullopt : std::optional{now};
+                motor_deadline_ns_ = motor_command_at_ ? deadline_ns : std::nullopt;
             } else if (drive_watchdog_timed_out_) {
                 drive_control_reason_ = "idle";
             }
@@ -644,6 +645,12 @@ void ChassisDaemon::expire_outputs_locked(std::chrono::steady_clock::time_point 
     if ((motor_command_at_ && now - *motor_command_at_ >= timeout) ||
         (steering_command_at_ && now - *steering_command_at_ >= timeout)) {
         stop_outputs_locked("watchdog_timeout");
+    } else if (motor_deadline_ns_ && monotonic_time_ns() >= *motor_deadline_ns_) {
+        // Keep the steering angle while the vehicle brakes. Its own watchdog still applies.
+        disable_speed_control_locked("expired_drive");
+        motor_deadline_ns_.reset();
+        motor_command_at_.reset();
+        write_pwm_locked(PwmOutput::motor, 0);
     } else if (beep_until_ != std::chrono::steady_clock::time_point{} && now >= beep_until_) {
         beep_until_ = {};
         write_pwm_locked(PwmOutput::motor, 0);
@@ -653,6 +660,7 @@ void ChassisDaemon::expire_outputs_locked(std::chrono::steady_clock::time_point 
 void ChassisDaemon::stop_outputs_locked(const std::string& reason)
 {
     disable_speed_control_locked(reason);
+    motor_deadline_ns_.reset();
     motor_command_at_.reset();
     steering_command_at_.reset();
     drive_watchdog_timed_out_ = reason == "watchdog_timeout";

@@ -172,6 +172,7 @@ private:
     std::string drive_control_reason_ = "idle";
     std::optional<std::chrono::steady_clock::time_point> motor_command_at_;
     std::optional<std::chrono::steady_clock::time_point> steering_command_at_;
+    std::optional<long long> motor_deadline_ns_;
     bool drive_watchdog_timed_out_ = false;
     DriveApplication drive_application_;
     std::chrono::steady_clock::time_point beep_until_;

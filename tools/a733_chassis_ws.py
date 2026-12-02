@@ -39,6 +39,7 @@ LIDAR_MOUNT_INVERTED = True
 LIDAR_PREVIEW_HEADER = struct.Struct("<4sQHHH")
 LIDAR_PREVIEW_POINT = struct.Struct("<HH")
 LIDAR_COURSE_PROTOCOL = "pi-tractor-course-v1"
+LIDAR_MAP_FILES = (Path("/run/pi-tractor-lidar-map.json"), Path("/var/lib/pi-tractor/course/latest-map.json"))
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
@@ -854,6 +855,17 @@ class WebSocketServer:
         if target == "/lidar/scan":
             data = json.dumps(self.lidar.snapshot(request_scan=method == "GET"), separators=(",", ":")).encode()
             conn.sendall(http_response(200, data, "application/json; charset=utf-8", method=method))
+            return
+        if target == "/lidar/map":
+            for path in LIDAR_MAP_FILES:
+                try:
+                    body = path.read_bytes()
+                except OSError:
+                    continue
+                break
+            else:
+                body = b'{"status":"waiting"}'
+            conn.sendall(http_response(200, body, "application/json; charset=utf-8", method=method))
             return
         if target not in ("/", "/index.html"):
             conn.sendall(http_response(404, b"not found\n", method=method))

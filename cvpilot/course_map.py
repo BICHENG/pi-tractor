@@ -99,9 +99,11 @@ class Map:
         if free.shape != occupied.shape or free.ndim != 2:
             raise ValueError("The occupancy and coverage arrays must share a map grid")
         self.origin = origin
+        self.free = np.asarray(free, dtype=bool)
         self.occupied = np.asarray(occupied, dtype=bool)
         self.h, self.w = free.shape
-        unknown_or_occupied = np.ascontiguousarray(~(free.astype(bool) & ~self.occupied), dtype=np.uint8)
+        self.margin = margin
+        unknown_or_occupied = np.ascontiguousarray(~(self.free & ~self.occupied), dtype=np.uint8)
         self.body = body
         rear, nose, half_width = body
         extent = math.ceil((max(abs(rear), nose) + half_width + 2 * margin) / CELL_MM)
@@ -141,6 +143,17 @@ class Map:
         iy, ix = self.occupied.nonzero()
         return np.ascontiguousarray(np.column_stack((ix, iy)) * CELL_MM + self.origin,
                                     dtype=np.float32)
+
+    def with_obstacles(self, points: np.ndarray) -> "Map":
+        """Overlay observed hits for this plan while preserving saved coverage."""
+        x, y = np.rint((points - self.origin) / CELL_MM).astype(int).T
+        valid = (0 <= x) & (x < self.w) & (0 <= y) & (y < self.h)
+        x, y = x[valid], y[valid]
+        if self.occupied[y, x].all():
+            return self
+        occupied = self.occupied.copy()
+        occupied[y, x] = True
+        return Map(self.free, occupied, self.origin, margin=self.margin, body=self.body)
 
 
 def assemble(views, origin: tuple[float, float], shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:

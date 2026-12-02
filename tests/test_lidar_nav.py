@@ -22,7 +22,7 @@ if HAS_VISION_LIBRARIES:
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from lidar_nav import (CourseContinuation, CourseEvidence, Lap, MapPreview, Waypoint, forward_sweep, get_plan,
-                           plan_course_window, refresh_saved_clearance)
+                           live_path_clear, plan_course_window, refresh_saved_clearance)
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
@@ -287,6 +287,17 @@ class LidarNavigationTest(unittest.TestCase):
             with self.assertRaisesRegex(TrialBlocked, "First gate is unreachable"):
                 plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
                                    time.monotonic() + 2, gate_count=2)
+
+    def test_rolling_window_plans_around_live_obstacle_missing_from_saved_map(self):
+        gates = (CourseGate(Pose(490, -110, 0)), CourseGate(Pose(890, 0, 0), finish=True))
+        live = np.array([(305, y) for y in range(-30, 31, 12)])
+        path = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, live,
+                                  time.monotonic() + 5, gate_count=2)
+
+        self.assertGreaterEqual(path.next_gate, 1)
+        self.assertTrue(live_path_clear(live, self.pose, path.path, TURN_RADII))
+        self.assertGreater(max(abs(step.end.y) for step in path.path), 140)
+        self.assertFalse(self.grid.occupied.any())
 
     def test_a_verified_first_gate_can_be_followed_while_the_next_is_unavailable(self):
         gates = (CourseGate(Pose(250, 0, 0)), CourseGate(Pose(540, 1700, 0), finish=True))

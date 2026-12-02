@@ -487,6 +487,12 @@ def live_path_clear(points: np.ndarray, start: Pose, path: list[Primitive], radi
     return True
 
 
+def live_planning_grid(grid: Map, pose: Pose, points: np.ndarray) -> Map:
+    observed = grid.with_obstacles(map_points(points, pose))
+    # A near return can round into the parked footprint. The exact live checks still cover that case.
+    return observed if observed.clear(pose) else grid
+
+
 def clearance_cost(grid: Map) -> np.ndarray:
     obstacle_distance = cv2.distanceTransform((~grid.occupied).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_5)
     half_width_cells = BODY_MM[2] / CELL_MM
@@ -525,7 +531,8 @@ def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index
 
 
 def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, *, max_nodes: int = 26000):
-    return plan_course_gate(grid, pose, route.gates, route.index, radii, points, max_nodes=max_nodes)
+    return plan_course_gate(live_planning_grid(grid, pose, points), pose, route.gates, route.index,
+                            radii, points, max_nodes=max_nodes)
 
 
 @dataclass(frozen=True)
@@ -543,6 +550,7 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
                        points: np.ndarray, deadline: float, *, gate_count: int) -> CourseWindow:
     if time.monotonic() >= deadline:
         raise TrialBlocked("The route planning deadline expired")
+    grid = live_planning_grid(grid, pose, points)
     through = min(len(gates), first_gate + gate_count, first_gate + STARTING_GATES)
     if through > first_gate + 1:
         cost = clearance_cost(grid)

@@ -585,6 +585,25 @@ class LidarNavigationTest(unittest.TestCase):
                 runner.drive(0, 2000, valid)
         runner.control.set_control.assert_not_called()
 
+    def test_partial_view_tracks_the_known_wall_before_spending_time_on_other_returns(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.radii, runner.grid, runner.passage = self.pose, TURN_RADII, self.grid, None
+        runner.seq, runner.count, runner.previous_steer, runner.on_pose = 1, 0, 0, None
+        runner.scan = {"sequence": 1}
+        runner.registration_full_support = False
+        runner.drive_until = 10.08
+        state = {"measured_encoder_rate": 1000, "count": 0, "aux_button_seq": 0, "aux_sensor_done_seq": 0}
+        runner.initial, runner.state = state, Mock(return_value=state)
+        runner.registration = Mock(full_support=False)
+        runner.registration.track_visible_walls.return_value = self.pose, 6
+        frame = {"sequence": 2, "points": [(0, 600)], "course": {"forward_deg": 0, "fov_deg": 180}, "hz": 10}
+        with patch("mapped_course.fetch_scan", return_value=(frame, 10.18)), \
+                patch("mapped_course.time.monotonic", return_value=10.01):
+            runner.next_scan(10.22)
+        runner.registration.locate.assert_not_called()
+        runner.registration.track_visible_walls.assert_called_once()
+        self.assertEqual(runner.recovered_drive_by, 10.08)
+
     def test_two_equally_good_wall_matches_cannot_restart_drive(self):
         y = np.arange(-460, 500, CELL_MM)
         x = np.arange(340, 840, CELL_MM)

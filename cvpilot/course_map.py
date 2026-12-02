@@ -418,6 +418,7 @@ class Registration:
         source = points[(ranges > 250) & (ranges < 2100)]
         if len(source) < 56:
             return None
+        total = len(source)
         x, y, yaw = guess.lidar()
         a, b = math.cos(yaw), math.sin(yaw)
         indices, squared = self._neighbors(source @ ((a, b), (-b, a)), np.array((x, y)))
@@ -428,6 +429,7 @@ class Registration:
             match = self._fit(source, guess, alignment, True, verify_projection=True)
             if (match is not None and math.dist(match.pose.lidar()[:2], (x, y)) <= self._wall_shift
                     and abs(yaw_delta(match.pose.yaw, yaw)) <= self._wall_turn):
+                self.full_support = match.full_support and len(source) >= .58 * total
                 return match.pose, match.error
         return None
 

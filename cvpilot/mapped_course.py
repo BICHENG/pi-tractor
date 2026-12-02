@@ -180,13 +180,18 @@ class FieldRun:
             guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
             points = scan_points(scan, rate, self.previous_steer, radii)
             registration_started_ns = time.monotonic_ns()
-            match = self.registration.locate(points, guess, constrain_motion=course)
-            recovered = False
             drive_limit = math.inf if stationary(state) else self.drive_until
+            retry_until = min(deadline, valid_until, drive_limit) - DRIVE_RESERVE_S
+            partial_view = course and self.scan is not None and not self.registration_full_support
+            match = None
+            if partial_view and time.monotonic() < retry_until:
+                match = self.registration.track_visible_walls(points, guess, retry_until)
+            recovered = match is not None
+            if match is None:
+                match = self.registration.locate(points, guess, constrain_motion=course)
             if match is None and course:
-                retry_until = min(deadline, valid_until, drive_limit) - DRIVE_RESERVE_S
                 if time.monotonic() < retry_until:
-                    if self.scan is not None:
+                    if self.scan is not None and not partial_view:
                         match = self.registration.track_visible_walls(points, guess, retry_until)
                     if match is None and time.monotonic() < retry_until:
                         match = self.registration.recover(points, guess, retry_until)

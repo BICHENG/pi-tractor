@@ -122,7 +122,9 @@ python tools/qualify_runs.py <基线CSV> <候选CSV>
 
 ### LiDAR 绕圈与回放
 
-在车载板上启动，默认以 530 cnt/s 连续跑 3 圈，第三圈回起点停车。运行记录与地图保存在 /var/lib/pi-tractor/course/，现场原始数据保留在车辆和私有归档。
+从预定停车的直道位置起跑。在板端网页的 LiDAR 场地地图点击「开始三圈」，控制器使用已启用的调速表，第三圈回起点停稳。运行时可点击「停车」。各圈用时显示在地图下，运行记录与地图保存在 `/var/lib/pi-tractor/course/`。
+
+在车载板上可运行固定 530 cnt/s 的三圈评测基线：
 
 ```bash
 PYTHONPATH=/root python3 ~/cvpilot/lidar_nav.py --execute

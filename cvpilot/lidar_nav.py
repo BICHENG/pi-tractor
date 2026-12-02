@@ -563,11 +563,18 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             return forward_sweep(grid, pose, radii, points, travel, steer)
 
         # The search carries the last confirmed crossing, so the route cannot skip a gate.
-        for last in range(through - 1, first_gate - 1, -1):
+        sharp_turn = abs(yaw_delta(gates[first_gate].pose.yaw, pose.yaw)) >= math.pi / 3
+        ends = range(through - 1, first_gate - 1, -1)
+        if sharp_turn:
+            # Establish the turn first. The rolling worker can extend it as the car approaches.
+            ends = (first_gate, *range(through - 1, first_gate, -1))
+        for last in ends:
             gate = gates[last]
             distance = math.hypot(gate.pose.x - pose.x, gate.pose.y - pose.y)
             next_gate_only = last == first_gate
-            if next_gate_only:
+            if next_gate_only and sharp_turn and distance >= 400:
+                trials = ((145, 3.25), (90, 1.4), (52, 1.5))
+            elif next_gate_only:
                 trials = ((125, 1.55), (100, 2.0), (52, 2.0)) if distance >= 400 else ((52, 2.0),)
             else:
                 # Start rolling on two reachable gates if checking a third would delay departure.

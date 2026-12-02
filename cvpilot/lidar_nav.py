@@ -4,16 +4,19 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from functools import cache
 from itertools import count
 import json
 import math
+from multiprocessing import get_context
 import os
 from pathlib import Path
 from threading import Event, Thread
 import time
-from typing import Callable
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
@@ -28,6 +31,8 @@ from mapped_course import (FORWARD_LOOKAHEAD_MM, FORWARD_STOP_MM, LIVE_CLEARANCE
 
 REVERSE_BRAKE_MM = 50
 REVERSE_LAP_SECONDS = 1.0
+STARTING_GATES = 3
+CONTINUATION_GATES = 2
 
 
 @dataclass(frozen=True)
@@ -176,9 +181,10 @@ class MapPreview:
                      "origin": [evidence.origin[0] + x*CELL_MM, evidence.origin[1] + y*CELL_MM],
                      "runs": runs}
 
-    def set_path(self, start: Pose, path: list[Primitive], radii) -> None:
+    def set_path(self, start: Pose, path: Sequence[Primitive], radii, *, append: bool = False) -> None:
         self.next_publish = 0.0
-        self.path = [[round(start.x, 1), round(start.y, 1)]]
+        if not append:
+            self.path = [[round(start.x, 1), round(start.y, 1)]]
         for step in path:
             model = REVERSE_RADII if step.travel < 0 else radii
             for distance in np.linspace(0, step.travel, max(3, int(abs(step.travel) / 35) + 2))[1:]:
@@ -418,14 +424,13 @@ def clearance_cost(grid: Map) -> np.ndarray:
     return 2 * np.square(np.maximum(0, (2 * half_width_cells - obstacle_distance) / half_width_cells))
 
 
-def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, *,
-                      gate_index: int | None = None, max_nodes: int = 26000):
-    index = route.index if gate_index is None else gate_index
+def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index: int, radii, points: np.ndarray, *,
+                     max_nodes: int = 26000):
     if not live_arc_clear(points, 0, 0, radii, margin=LIVE_CLEARANCE_MM):
-        raise TrialBlocked("Live LiDAR blocks the parked footprint")
-    gate = route.gates[index]
+        raise TrialBlocked("Live LiDAR blocks the route segment start")
+    gate = gates[index]
     cost = clearance_cost(grid)
-    following = None if gate.finish else GatePassage(route.gates[index+1], grid, radii)
+    following = None if gate.finish else GatePassage(gates[index+1], grid, radii)
 
     @cache
     def onward(pose: Pose) -> bool:
@@ -447,22 +452,91 @@ def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: 
     raise TrialBlocked("No swept path through the next two saved course gates")
 
 
-def plan_course_window(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, deadline: float):
-    target, corner, path = plan_saved_course(grid, pose, route, radii, points)
+def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, *, max_nodes: int = 26000):
+    return plan_course_gate(grid, pose, route.gates, route.index, radii, points, max_nodes=max_nodes)
+
+
+@dataclass(frozen=True)
+class CourseWindow:
+    start: Pose
+    first_gate: int
+    next_gate: int
+    target: Waypoint
+    corner: bool
+    path: tuple[Primitive, ...]
+    limited_by: str = ""
+
+
+def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], first_gate: int, radii,
+                       points: np.ndarray, deadline: float, *, gate_count: int) -> CourseWindow:
+    if time.monotonic() >= deadline:
+        raise TrialBlocked("The route planning deadline expired")
+    target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points)
     observed = map_points(points, pose)
-    for index in range(route.index + 1, len(route.gates)):
+    next_gate = first_gate + 1
+    limited_by = ""
+    for index in range(next_gate, min(len(gates), first_gate + gate_count)):
         if time.monotonic() >= deadline:
+            limited_by = "The route planning deadline expired"
             break
         end = path[-1].end
         try:
-            next_target, turning, suffix = plan_saved_course(grid, end, route, radii, lidar_points(observed, end),
-                                                             gate_index=index)
+            next_target, turning, suffix = plan_course_gate(grid, end, gates, index, radii, lidar_points(observed, end))
         except TrialBlocked as error:
-            record("course_window_limited", checked_gates=index, reason=str(error))
+            limited_by = str(error)
             break
         target, corner = next_target, corner or turning
         path.extend(suffix)
-    return target, corner, path
+        next_gate = index + 1
+    return CourseWindow(pose, first_gate, next_gate, target, corner, tuple(path), limited_by)
+
+
+class CourseContinuation:
+    def __init__(self, planner, grid: Map, gates: tuple[CourseGate, ...], radii, window: CourseWindow,
+                 deadline: float, on_append=None):
+        self.planner, self.grid, self.gates, self.radii = planner, grid, gates, radii
+        self.window, self.deadline, self.on_append = window, deadline, on_append
+        self.future = None
+        self.unavailable = False
+
+    def prefetch(self, pose: Pose, points: np.ndarray) -> None:
+        end, index = self.window.path[-1].end, self.window.next_gate
+        try:
+            self.requested_at = time.monotonic()
+            tail_points = lidar_points(map_points(points, pose), end)
+            self.future = self.planner.submit(plan_course_window, self.grid, end, self.gates, index, self.radii,
+                                              tail_points, self.deadline, gate_count=CONTINUATION_GATES)
+        except BrokenProcessPool as error:
+            self.unavailable = True
+            record("course_continuation_unavailable", next_gate=index, reason=str(error))
+
+    def __call__(self, pose: Pose, points: np.ndarray):
+        if self.unavailable or time.monotonic() >= self.deadline:
+            return None
+        if self.future is None:
+            self.prefetch(pose, points)
+        if self.future is None or not self.future.done():
+            return None
+        future, self.future = self.future, None
+        try:
+            result = future.result()
+        except (TrialBlocked, BrokenProcessPool) as error:
+            self.unavailable = True
+            record("course_continuation_unavailable", next_gate=self.window.next_gate, reason=str(error))
+            return None
+        if (result.start != self.window.path[-1].end or result.first_gate != self.window.next_gate
+                or not result.first_gate < result.next_gate <= len(self.gates) or not result.path):
+            raise TrialBlocked("The route continuation does not join the verified endpoint")
+        self.window = result
+        record("course_continuation", from_gate=result.first_gate, through_gate=result.next_gate,
+               latency_ms=round((time.monotonic()-self.requested_at)*1000), limited_by=result.limited_by)
+        if self.on_append is not None:
+            self.on_append(result.start, result.path)
+        return result.target, result.path, result.next_gate == len(self.gates)
+
+    def close(self) -> None:
+        if self.future is not None:
+            self.future.cancel()
 
 
 def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None = None):
@@ -735,7 +809,10 @@ def run(args: argparse.Namespace) -> int:
         scanner = Thread(target=keep_lidar_running, args=(scanner_stop,), daemon=True)
         scanner.start()
     end = time.monotonic() + args.seconds
+    planner = None
     try:
+        if args.execute and route is not None:
+            planner = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
         failures = 0
         pending = None
         for index in count():
@@ -760,6 +837,7 @@ def run(args: argparse.Namespace) -> int:
                     record("parked_map_refreshed", count=state["count"])
             reverse_time = min(REVERSE_COMMAND_S, REVERSE_LAP_SECONDS - lap.reverse_seconds - .03)
             recovering = False
+            window = None
             for attempt in range(3):
                 route_error = "The saved map blocks the parked footprint"
                 if grid.clear(runner.pose):
@@ -768,7 +846,11 @@ def run(args: argparse.Namespace) -> int:
                             if route is None:
                                 departure = get_plan(grid, runner.pose, lap, runner.radii, points)
                             else:
-                                departure = plan_course_window(grid, runner.pose, route, runner.radii, points, end)
+                                window = plan_course_window(grid, runner.pose, route.gates, route.index, runner.radii,
+                                                            points, end, gate_count=STARTING_GATES if planner else len(route.gates))
+                                if window.limited_by:
+                                    record("course_window_limited", through_gate=window.next_gate, reason=window.limited_by)
+                                departure = window.target, window.corner, window.path
                         else:
                             target, corner = pending
                             exit_path = choose_path(grid, runner.pose, target, 0, runner.radii)
@@ -826,6 +908,7 @@ def run(args: argparse.Namespace) -> int:
                     raise TrialBlocked("The vehicle moved before the first waypoint")
             previous_count = state["count"]
             reversing = path[0].travel < 0
+            continuation = None
             try:
                 if reversing:
                     spent = lap.reverse_seconds
@@ -840,10 +923,18 @@ def run(args: argparse.Namespace) -> int:
                     if route is None:
                         pending = target, corner
                 else:
+                    if window is not None and planner is not None and window.next_gate < len(route.gates):
+                        continuation = CourseContinuation(
+                            planner, grid, route.gates, runner.radii, window, end,
+                            on_append=lambda pose, steps: preview.set_path(pose, steps, runner.radii, append=True))
+                        continuation.prefetch(runner.pose, points)
                     runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
-                                  on_progress=record_gate if route is not None else None)
+                                  on_progress=record_gate if route is not None else None, continuation=continuation)
             except TrialBlocked as error:
                 record("replan", reason=str(error))
+            finally:
+                if continuation is not None:
+                    continuation.close()
             # A valid parked pose can touch the old map's clearance margin. Rebuild the grid
             # from fresh observations before testing any new motion, never while driving.
             points, state, grid = update_parked_map(runner, evidence, lap, preview, extra=3)
@@ -863,20 +954,24 @@ def run(args: argparse.Namespace) -> int:
         raise
     finally:
         scanner_stop.set()
-        if scanner is not None:
-            scanner.join(timeout=.25)
-        if args.execute:
-            runner.release()
-            stopped = runner.state()
-            until = time.monotonic() + 1.5
-            while not stationary(stopped) and time.monotonic() < until:
-                time.sleep(.045)
+        try:
+            if scanner is not None:
+                scanner.join(timeout=.25)
+            if args.execute:
+                runner.release()
                 stopped = runner.state()
-            record("final_state", parked=stationary(stopped), count=stopped["count"])
-        if args.execute or not loaded:
-            evidence.save(args.map, lap, runner.pose, status)
-            preview.status = status
-            preview.publish(runner.pose, checkpoint=True)
+                until = time.monotonic() + 1.5
+                while not stationary(stopped) and time.monotonic() < until:
+                    time.sleep(.045)
+                    stopped = runner.state()
+                record("final_state", parked=stationary(stopped), count=stopped["count"])
+            if args.execute or not loaded:
+                evidence.save(args.map, lap, runner.pose, status)
+                preview.status = status
+                preview.publish(runner.pose, checkpoint=True)
+        finally:
+            if planner is not None:
+                planner.shutdown(wait=False, cancel_futures=True)
 
 
 def main() -> int:

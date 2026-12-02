@@ -1,4 +1,5 @@
 import importlib.util
+from dataclasses import replace
 import math
 from pathlib import Path
 import sys
@@ -16,8 +17,8 @@ if HAS_VISION_LIBRARIES:
     from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move
     from course_route import CourseGate, CourseRoute
     from course_trial import TrialBlocked
-    from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
-    from mapped_course import COUNTS_PER_MM, FieldRun
+    from lidar_nav import CourseContinuation, CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
+    from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun
 
 
 class StraightGoals:
@@ -126,7 +127,8 @@ class LidarNavigationTest(unittest.TestCase):
         runner = FieldRun.__new__(FieldRun)
         runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
         until = time.monotonic() + 5
-        runner.passage, _, path = plan_course_window(self.grid, self.pose, route, TURN_RADII, scan, until)
+        window = plan_course_window(self.grid, self.pose, route.gates, 0, TURN_RADII, scan, until, gate_count=3)
+        runner.passage = window.target
         steering, rate = 0.0, 0.0
         crossed = []
 
@@ -146,10 +148,65 @@ class LidarNavigationTest(unittest.TestCase):
 
         runner.next_scan, runner.drive, runner.halt = fresh_scan, drive, Mock()
         with patch("mapped_course.record"):
-            runner.follow(path, deadline=until, on_progress=observe)
+            runner.follow(window.path, deadline=until, on_progress=observe)
 
         self.assertEqual(crossed, [1, 2, 3])
         runner.halt.assert_called_once()
+
+    def test_rolling_path_joins_while_driving_or_stops_within_its_checked_prefix(self):
+        gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)), CourseGate(Pose(840, 0, 0), finish=True))
+        scan = np.empty((0, 2))
+        for condition, reason in (
+            ("ready", ""), ("late", "unavailable within stopping distance"),
+            ("bad_seam", "does not join the verified endpoint"), ("lidar_lost", "LiDAR sweeps timed out"),
+        ):
+            with self.subTest(condition=condition), patch("mapped_course.record"), patch("lidar_nav.record"):
+                runner = FieldRun.__new__(FieldRun)
+                runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+                until = time.monotonic() + 5
+                window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, scan, until, gate_count=1)
+                runner.passage = window.target
+                rate, sweeps = 0.0, 0
+
+                def fresh_scan(_deadline):
+                    nonlocal sweeps
+                    sweeps += 1
+                    if condition == "lidar_lost" and sweeps == 7:
+                        return None
+                    runner.pose = move(runner.pose, rate / (10 * COUNTS_PER_MM), 0)
+                    return scan, {"measured_encoder_rate": rate}, until
+
+                def drive(_steer, rate_command, _valid):
+                    nonlocal rate
+                    rate = rate_command
+
+                def submit(fn, *args, **kwargs):
+                    result = fn(*args, **kwargs)
+                    if condition == "bad_seam":
+                        result = replace(result, start=self.pose)
+                    return Mock(done=lambda: condition == "bad_seam" or (condition == "ready" and sweeps >= 8),
+                                result=Mock(return_value=result))
+
+                planner, appended = Mock(), Mock()
+                planner.submit.side_effect = submit
+                rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, until, appended)
+                rolling.prefetch(self.pose, scan)
+                runner.next_scan, runner.drive, runner.halt = fresh_scan, Mock(side_effect=drive), Mock()
+
+                if condition == "ready":
+                    runner.follow(window.path, continuation=rolling)
+                    appended.assert_called_once()
+                    self.assertGreater(runner.pose.x, 750)
+                else:
+                    with self.assertRaisesRegex(TrialBlocked, reason):
+                        runner.follow(window.path, continuation=rolling)
+                    appended.assert_not_called()
+                    self.assertLess(runner.pose.x + (FORWARD_COAST_MM if rate else 0), window.path[-1].end.x)
+                if condition == "bad_seam":
+                    runner.drive.assert_not_called()
+                else:
+                    runner.drive.assert_called()
+                runner.halt.assert_called_once()
 
     def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)

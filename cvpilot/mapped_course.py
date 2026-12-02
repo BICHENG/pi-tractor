@@ -22,6 +22,7 @@ FORWARD_RATE = 530
 FORWARD_STOP_MM = 48
 FORWARD_LOOKAHEAD_MM = 55
 FORWARD_COAST_MM = 27  # Rounded up from the last moving sample to the measured stop.
+TRACK_SAMPLE_MM = 9
 LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
 REVERSE_COMMAND_S = 0.65
@@ -264,17 +265,22 @@ class FieldRun:
                stopped=stationary(final))
         return elapsed
 
-    def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None, on_progress=None) -> None:
+    def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
+               on_progress=None, continuation=None) -> None:
         samples = [self.pose]
         stations = [0.0]
         commands = [path[0].steer]
-        for primitive in path:
-            base, start_mm = samples[-1], stations[-1]
-            intervals = max(2, math.ceil(primitive.travel / 9))
-            for distance in np.linspace(0, primitive.travel, intervals + 1)[1:]:
-                samples.append(move(base, float(distance), primitive.steer, self.radii))
-                stations.append(start_mm + float(distance))
-                commands.append(primitive.steer)
+
+        def append_steps(steps):
+            for primitive in steps:
+                base, start_mm = samples[-1], stations[-1]
+                intervals = max(2, math.ceil(primitive.travel / TRACK_SAMPLE_MM))
+                for distance in np.linspace(0, primitive.travel, intervals + 1)[1:]:
+                    samples.append(move(base, float(distance), primitive.steer, self.radii))
+                    stations.append(start_mm + float(distance))
+                    commands.append(primitive.steer)
+
+        append_steps(path)
         index, cycles = 0, 0
         if deadline is None:
             deadline = time.monotonic() + 32
@@ -286,15 +292,26 @@ class FieldRun:
                 points, state, valid = result
                 if on_progress is not None:
                     on_progress(self.pose, state)
-                if self.passage.reached(self.pose):
+                if continuation is not None:
+                    if more := continuation(self.pose, points):
+                        self.passage, steps, terminal = more
+                        append_steps(steps)
+                        if terminal:
+                            continuation = None
+                if continuation is None and self.passage.reached(self.pose):
                     return
                 x, y = self.pose.x, self.pose.y
                 index = min(range(index, min(index + 11, len(samples))),
                             key=lambda i: ((samples[i].x - x)**2 + (samples[i].y - y)**2
                                            + (80*yaw_delta(samples[i].yaw, self.pose.yaw))**2))
                 closest = samples[index]
-                if math.hypot(closest.x - x, closest.y - y) > 32:
+                tracking_error = math.hypot(closest.x - x, closest.y - y)
+                if tracking_error > 32:
                     raise TrialBlocked("Tracking diverged from the mapped route")
+                rate = max(FORWARD_RATE, abs(state["measured_encoder_rate"])) / COUNTS_PER_MM
+                stopping = max(FORWARD_STOP_MM, rate * SCAN_DEADLINE_S + FORWARD_COAST_MM)
+                if continuation is not None and stations[-1] - stations[index] <= stopping + tracking_error + TRACK_SAMPLE_MM:
+                    raise TrialBlocked("The next route segment is unavailable within stopping distance")
                 aim_index = bisect_right(stations, stations[index] + FORWARD_LOOKAHEAD_MM, lo=index + 1) - 1
                 aim = samples[aim_index]
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
@@ -306,8 +323,6 @@ class FieldRun:
                 pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 travel = min(FORWARD_LOOKAHEAD_MM, math.hypot(dx, dy))
-                rate = max(FORWARD_RATE, abs(state["measured_encoder_rate"])) / COUNTS_PER_MM
-                stopping = max(FORWARD_STOP_MM, rate * SCAN_DEADLINE_S + FORWARD_COAST_MM)
                 options = []
                 candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
                 for sweep in dict.fromkeys((max(stopping, travel), stopping)):

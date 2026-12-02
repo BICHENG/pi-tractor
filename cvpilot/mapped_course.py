@@ -402,6 +402,7 @@ class FieldRun:
                 for band in bands:
                     request = FORWARD_RATE if band is None else band.target
                     braking = stopping if band is None else max(stopping, band.stopping)
+                    checked_travel = braking
                     curve_limit = allowed_curvature if band is None else min(allowed_curvature, band.curvature)
                     if band is not None and band is not speed_calibration.bands[0]:
                         if continuation is not None and remaining <= braking:
@@ -410,6 +411,7 @@ class FieldRun:
                         margin = LIVE_CLEARANCE_MM + (30 if request > 1000 else 18)
                         if not live_corridor_clear(points, self.pose, samples[index:end:2], margin):
                             continue
+                        checked_travel = max(braking, band.preview)
                     if request > 1000 and (curvature(self.previous_steer, self.radii) > curve_limit
                                            or not self.feasible(points, braking, self.previous_steer, margin=LIVE_CLEARANCE_MM)):
                         continue
@@ -428,7 +430,7 @@ class FieldRun:
                     candidates = (scheduled,) if fixed_steering else (
                         pursuit, scheduled, self.previous_steer, -1, -.65, -.32, 0, .32, .65, 1)
                     # At low speed, the checked braking arc can extend past the waypoint while the suffix is pending.
-                    for sweep in dict.fromkeys((max(braking, travel), braking)):
+                    for sweep in dict.fromkeys((max(checked_travel, travel), checked_travel)):
                         for candidate in dict.fromkeys(candidates):
                             if curvature(candidate, self.radii) > curve_limit:
                                 continue

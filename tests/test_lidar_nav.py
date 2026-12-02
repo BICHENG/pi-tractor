@@ -288,6 +288,15 @@ class LidarNavigationTest(unittest.TestCase):
                 plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
                                    time.monotonic() + 2, gate_count=2)
 
+    def test_a_straight_finish_still_requires_the_offset_checkpoint(self):
+        gates = (CourseGate(Pose(485, -275, -.1)), CourseGate(Pose(925, 0, 0), finish=True))
+        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
+                                    time.monotonic() + 5, gate_count=2)
+
+        self.assertEqual(window.next_gate, 2)
+        self.assertTrue(gates[-1].contains(window.path[-1].end))
+        self.assertLess(min(step.end.y for step in window.path), -70)
+
     def test_rolling_window_plans_around_live_obstacle_missing_from_saved_map(self):
         gates = (CourseGate(Pose(490, -110, 0)), CourseGate(Pose(890, 0, 0), finish=True))
         live = np.array([(305, y) for y in range(-30, 31, 12)])
@@ -382,6 +391,18 @@ class LidarNavigationTest(unittest.TestCase):
                 else:
                     runner.drive.assert_called()
                 runner.halt.assert_called_once()
+
+    def test_queued_route_extension_expires_during_its_own_planning_window(self):
+        gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0), finish=True))
+        points = np.empty((0, 2))
+        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, points,
+                                    time.monotonic() + 3, gate_count=1)
+        planner = Mock()
+        for lap_deadline, expected in ((220.0, 104.0), (102.0, 102.0)):
+            rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, lap_deadline)
+            with patch("lidar_nav.time.monotonic", return_value=100.0):
+                rolling.prefetch(self.pose, points)
+            self.assertEqual(planner.submit.call_args.args[-1], expected)
 
     def test_short_path_can_finish_while_waiting_only_with_a_clear_braking_arc(self):
         end = move(self.pose, 52, 0)
@@ -485,6 +506,19 @@ class LidarNavigationTest(unittest.TestCase):
                 else:
                     runner.drive.assert_not_called()
                 runner.halt.assert_called_once()
+
+        # A mapped obstruction beyond the first braking arc still rules out accelerating toward it.
+        occupied = self.grid.occupied.copy()
+        x, y, _ = self.grid.index(Pose(340, 0, 0))
+        occupied[y, x] = True
+        runner.grid = Map(self.grid.free, occupied, self.grid.origin)
+        runner.pose, runner.registration_error_mm, runner.previous_steer = self.pose, 3, 0
+        runner.next_scan = Mock(side_effect=[(np.empty((0, 2)), {"measured_encoder_rate": 0, "target_encoder_rate": 0},
+                                                  time.monotonic()+.16), None])
+        runner.drive, runner.halt = Mock(), Mock()
+        with patch("mapped_course.record"), self.assertRaisesRegex(TrialBlocked, "timed out"):
+            runner.follow(straight, speed_calibration=calibration)
+        self.assertEqual(runner.drive.call_args.args[1], 1250)
 
     def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)

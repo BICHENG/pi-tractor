@@ -22,7 +22,7 @@ from typing import Callable, Sequence
 import cv2
 import numpy as np
 
-from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
+from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
                         assemble, move, plan, scan_points, yaw_delta)
 from course_route import CourseGate, CourseRoute
 from course_speed import DEFAULT_CALIBRATION, SpeedCalibration
@@ -35,6 +35,7 @@ REVERSE_BRAKE_MM = 50
 REVERSE_LAP_SECONDS = 1.0
 STARTING_GATES = 3
 CONTINUATION_GATES = 2
+COURSE_PLAN_WINDOW_S = 4.0
 
 
 @dataclass(frozen=True)
@@ -548,8 +549,10 @@ class CourseWindow:
 
 def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], first_gate: int, radii,
                        points: np.ndarray, deadline: float, *, gate_count: int) -> CourseWindow:
-    if time.monotonic() >= deadline:
+    now = time.monotonic()
+    if now >= deadline:
         raise TrialBlocked("The route planning deadline expired")
+    deadline = min(deadline, now + COURSE_PLAN_WINDOW_S)
     grid = live_planning_grid(grid, pose, points)
     through = min(len(gates), first_gate + gate_count, first_gate + STARTING_GATES)
     if through > first_gate + 1:
@@ -559,30 +562,27 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
         def first_step(travel: float, steer: float) -> bool:
             return forward_sweep(grid, pose, radii, points, travel, steer)
 
-        # A single path through multiple gates can be verified without searching again at every crossing pose.
+        # The search carries the last confirmed crossing, so the route cannot skip a gate.
         for last in range(through - 1, first_gate - 1, -1):
             gate = gates[last]
             distance = math.hypot(gate.pose.x - pose.x, gate.pose.y - pose.y)
             next_gate_only = last == first_gate
-            spacings = (100, 52) if next_gate_only and distance >= 400 else (52,)
-            budget = 2.0 if next_gate_only else 1.0
+            if next_gate_only:
+                spacings = (100, 52) if distance >= 400 else (52,)
+            else:
+                # Start rolling on two reachable gates if checking a third would delay departure.
+                spacings = (90,) if last > first_gate + 1 else (90, 52)
             for spacing in spacings:
+                budget = 2.0 if next_gate_only else (.45 if spacing == 90 else 1.0)
                 path, _ = plan(grid, pose, GatePassage(gate, grid, radii), radii=radii,
                                step_mm=spacing, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
-                               clearance_cost=cost, deadline=min(deadline, time.monotonic() + budget))
-                if not path:
-                    continue
-                crossing, entry = first_gate, pose
-                for step in path:
-                    intervals = math.ceil(step.travel / ARC_SAMPLE_MM)
-                    for travel in np.linspace(0, step.travel, intervals + 1)[1:]:
-                        if crossing <= last and gates[crossing].contains(move(entry, float(travel), step.steer, radii)):
-                            crossing += 1
-                    entry = step.end
-                if crossing == last + 1 and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
+                               clearance_cost=cost, deadline=min(deadline, time.monotonic() + budget),
+                               checkpoints=() if next_gate_only else gates[first_gate:last + 1])
+                if path and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
+                    entry = path[-1].end
                     target = Waypoint(entry.x, entry.y, entry.yaw, radius=26)
                     corner = bool(abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4)
-                    return CourseWindow(pose, first_gate, crossing, target, corner, tuple(path))
+                    return CourseWindow(pose, first_gate, last + 1, target, corner, tuple(path))
     target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points, deadline=deadline)
     observed = map_points(points, pose)
     next_gate = first_gate + 1
@@ -616,9 +616,11 @@ class CourseContinuation:
         end, index = self.window.path[-1].end, self.window.next_gate
         try:
             self.requested_at = time.monotonic()
+            # Include queue time. A superseded request must release the planner before the lap ends.
+            expires = min(self.deadline, self.requested_at + COURSE_PLAN_WINDOW_S)
             tail_points = lidar_points(map_points(points, pose), end)
             self.future = self.planner.submit(plan_course_window, self.grid, end, self.gates, index, self.radii,
-                                              tail_points, self.deadline, gate_count=CONTINUATION_GATES)
+                                              tail_points, expires, gate_count=CONTINUATION_GATES)
         except BrokenProcessPool as error:
             self.unavailable = True
             record("course_continuation_unavailable", next_gate=index, reason=str(error))

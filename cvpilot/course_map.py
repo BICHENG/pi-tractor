@@ -1,6 +1,7 @@
 """Registered point-cloud map and collision-checked Ackermann path search."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from heapq import heappop, heappush
 from itertools import count
 import math
@@ -47,6 +48,13 @@ def move(pose: Pose, travel_mm: float, steer: float, radii=TURN_RADII) -> Pose:
     return Pose(*pose.project(x, y), yaw_delta(pose.yaw + theta, 0))
 
 
+@lru_cache(maxsize=128)
+def arc_offsets(travel: float, steer: float, radii: tuple[float, float]) -> tuple[Pose, ...]:
+    intervals = max(1, math.ceil(abs(travel) / ARC_SAMPLE_MM))
+    origin = Pose(0, 0, 0)
+    return tuple(move(origin, i * travel / intervals, steer, radii) for i in range(1, intervals + 1))
+
+
 @dataclass(frozen=True)
 class Primitive:
     end: Pose
@@ -58,6 +66,13 @@ class Goal(Protocol):
     def allows(self, pose: Pose) -> bool: ...
     def reached(self, pose: Pose) -> bool: ...
     def distance(self, pose: Pose) -> float: ...
+
+
+class Checkpoint(Protocol):
+    @property
+    def pose(self) -> Pose: ...
+    def contains(self, position: Pose) -> bool: ...
+    def distance(self, position: Pose) -> float: ...
 
 
 @dataclass(frozen=True)
@@ -132,12 +147,20 @@ class Map:
 
     def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Goal,
                   radii=TURN_RADII) -> bool:
-        intervals = max(1, math.ceil(abs(travel) / ARC_SAMPLE_MM))
-        for i in range(1, intervals + 1):
-            sample = move(pose, i * travel / intervals, steer, radii)
+        return self.arc_progress(pose, travel, steer, passage, radii) is not None
+
+    def arc_progress(self, pose: Pose, travel: float, steer: float, passage: Goal, radii,
+                     checkpoints: tuple[Checkpoint, ...] = (), progress: int = 0) -> int | None:
+        total = len(checkpoints)
+        a, b = math.cos(pose.yaw), math.sin(pose.yaw)
+        for offset in arc_offsets(travel, steer, tuple(radii)):
+            sample = Pose(pose.x + a*offset.x - b*offset.y, pose.y + b*offset.x + a*offset.y,
+                          yaw_delta(pose.yaw + offset.yaw, 0))
             if not self.clear(sample) or not passage.allows(sample):
-                return False
-        return True
+                return None
+            if progress < total and checkpoints[progress].contains(sample):
+                progress += 1
+        return progress
 
     def surface_points(self) -> np.ndarray:
         iy, ix = self.occupied.nonzero()
@@ -176,7 +199,8 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
          step_mm: int = 80, radii=TURN_RADII, reverse_radii=REVERSE_RADII,
          max_nodes: int = 16000, heuristic_weight: float = 1.18,
          first_step: Callable[[float, float], bool] | None = None,
-         clearance_cost: np.ndarray | None = None, deadline: float = math.inf) -> tuple[list[Primitive], int]:
+         clearance_cost: np.ndarray | None = None, deadline: float = math.inf,
+         checkpoints: tuple[Checkpoint, ...] = ()) -> tuple[list[Primitive], int]:
     """Search full swept routes. Only the first primitive may reverse."""
     if not grid.clear(start):
         return [], 0
@@ -186,33 +210,40 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
                      for steer in (0, -1, 1, -.65, .65, -.32, .32)]
     nodes, best, pending = [], {}, []
     sequence = count()
+    checkpoint_count = len(checkpoints)
+    remaining = [0.0] * checkpoint_count
+    for i in range(checkpoint_count - 2, -1, -1):
+        current, following = checkpoints[i].pose, checkpoints[i + 1].pose
+        remaining[i] = remaining[i + 1] + math.hypot(following.x - current.x, following.y - current.y)
 
-    def search_key(pose, reversed_):
-        return round(pose.x / 8), round(pose.y / 8), grid.index(pose)[2], reversed_
+    def search_key(pose, reversed_, progress):
+        return round(pose.x / 8), round(pose.y / 8), grid.index(pose)[2], reversed_, progress
 
-    def push(pose, parent, action, cost, reversed_):
-        key = search_key(pose, reversed_)
+    def push(pose, parent, action, cost, reversed_, progress):
+        key = search_key(pose, reversed_, progress)
         if best.get(key, math.inf) <= cost:
             return
         best[key] = cost
-        nodes.append((pose, parent, action, cost))
-        heappush(pending, (cost + heuristic_weight * passage.distance(pose), next(sequence), len(nodes)-1, reversed_))
+        nodes.append((pose, parent, action, cost, reversed_, progress))
+        distance = (checkpoints[progress].distance(pose) + remaining[progress]
+                    if progress < checkpoint_count else passage.distance(pose))
+        heappush(pending, (cost + heuristic_weight * distance, next(sequence), len(nodes)-1))
 
-    push(start, -1, None, 0.0, False)
+    push(start, -1, None, 0.0, False, 0)
     expanded = 0
     while pending and expanded < max_nodes and time.monotonic() < deadline:
-        _, _, node, reversed_ = heappop(pending)
-        pose, parent, action, cost = nodes[node]
-        if cost > best[search_key(pose, reversed_)]:
+        _, _, node = heappop(pending)
+        pose, parent, action, cost, reversed_, progress = nodes[node]
+        if cost > best[search_key(pose, reversed_, progress)]:
             continue
         expanded += 1
-        if action is not None and passage.reached(pose):
+        if action is not None and progress == checkpoint_count and passage.reached(pose):
             if time.monotonic() >= deadline:
                 break
             path = []
             while action is not None:
                 path.append(Primitive(pose, *action))
-                pose, parent, action, cost = nodes[parent]
+                pose, parent, action, _, _, _ = nodes[parent]
             return path[::-1], expanded
         for length, steer in forward_steps + (reverse_steps if parent < 0 else []):
             if parent < 0 and first_step is not None and not first_step(length, steer):
@@ -221,12 +252,14 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
             child = move(pose, length, steer, model)
             if not grid.clear(child) or not passage.allows(child):
                 continue
-            if grid.arc_clear(pose, length, steer, passage, model):
-                added = abs(length) * (1 + .15 * abs(steer)) + (45 if length < 0 else 0)
-                if clearance_cost is not None:
-                    x, y, _ = grid.index(child)
-                    added += abs(length) * clearance_cost[y, x]
-                push(child, node, (length, steer), cost + added, reversed_ or length < 0)
+            next_progress = grid.arc_progress(pose, length, steer, passage, model, checkpoints, progress)
+            if next_progress is None:
+                continue
+            added = abs(length) * (1 + .15 * abs(steer)) + (45 if length < 0 else 0)
+            if clearance_cost is not None:
+                x, y, _ = grid.index(child)
+                added += abs(length) * float(clearance_cost[y, x])
+            push(child, node, (length, steer), cost + added, reversed_ or length < 0, next_progress)
     return [], expanded
 
 

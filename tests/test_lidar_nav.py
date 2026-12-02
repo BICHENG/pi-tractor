@@ -17,7 +17,7 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move, scan_points
+    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move, plan, scan_points
     from course_route import CourseGate, CourseRoute
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
@@ -105,6 +105,19 @@ class LidarNavigationTest(unittest.TestCase):
                                       (np.vstack((rear, (155., 0.))), 63, 0)):
             with self.subTest(points=points, travel=travel, steer=steer):
                 self.assertFalse(rear_clearance_exit(points, travel, steer, TURN_RADII, 8))
+
+    def test_course_search_does_not_accept_a_path_after_its_deadline(self):
+        now = 0
+
+        def first_scan(_travel, _steer):
+            nonlocal now
+            now = 2
+            return True
+
+        with patch("course_map.time.monotonic", side_effect=lambda: now):
+            path, expanded = plan(self.grid, self.pose, Waypoint(500, 0, 0), first_step=first_scan, deadline=1)
+        self.assertEqual(path, [])
+        self.assertEqual(expanded, 1)
 
     def test_forward_stop_centers_steering_after_the_encoder_stops(self):
         runner = FieldRun.__new__(FieldRun)

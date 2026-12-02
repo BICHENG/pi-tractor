@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 import math
+import time
 from typing import Callable, Protocol
 
 import cv2
@@ -162,7 +163,7 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
          step_mm: int = 80, radii=TURN_RADII, reverse_radii=REVERSE_RADII,
          max_nodes: int = 16000, heuristic_weight: float = 1.18,
          first_step: Callable[[float, float], bool] | None = None,
-         clearance_cost: np.ndarray | None = None) -> tuple[list[Primitive], int]:
+         clearance_cost: np.ndarray | None = None, deadline: float = math.inf) -> tuple[list[Primitive], int]:
     """Search full swept routes. Only the first primitive may reverse."""
     if not grid.clear(start):
         return [], 0
@@ -186,13 +187,15 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
 
     push(start, -1, None, 0.0, False)
     expanded = 0
-    while pending and expanded < max_nodes:
+    while pending and expanded < max_nodes and time.monotonic() < deadline:
         _, _, node, reversed_ = heappop(pending)
         pose, parent, action, cost = nodes[node]
         if cost > best[search_key(pose, reversed_)]:
             continue
         expanded += 1
         if action is not None and passage.reached(pose):
+            if time.monotonic() >= deadline:
+                break
             path = []
             while action is not None:
                 path.append(Primitive(pose, *action))

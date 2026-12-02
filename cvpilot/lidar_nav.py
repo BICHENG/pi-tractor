@@ -426,7 +426,7 @@ def clearance_cost(grid: Map) -> np.ndarray:
 
 
 def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index: int, radii, points: np.ndarray, *,
-                     max_nodes: int = 26000):
+                     max_nodes: int = 26000, deadline: float = math.inf):
     if not live_arc_clear(points, 0, 0, radii, margin=LIVE_CLEARANCE_MM):
         raise TrialBlocked("Live LiDAR blocks the route segment start")
     gate = gates[index]
@@ -436,7 +436,7 @@ def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index
     @cache
     def onward(pose: Pose) -> bool:
         path, _ = plan(grid, pose, following, radii=radii, step_mm=65, max_nodes=3500,
-                       heuristic_weight=1.55, clearance_cost=cost)
+                       heuristic_weight=1.55, clearance_cost=cost, deadline=deadline)
         return bool(path)
 
     @cache
@@ -446,7 +446,9 @@ def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index
     passage = GatePassage(gate, grid, radii, onward if following is not None else None)
     for step in (65, 48, 85):
         path, _ = plan(grid, pose, passage, radii=radii, step_mm=step, max_nodes=max_nodes,
-                       heuristic_weight=1.65, first_step=first_step, clearance_cost=cost)
+                       heuristic_weight=1.65, first_step=first_step, clearance_cost=cost, deadline=deadline)
+        if time.monotonic() >= deadline:
+            raise TrialBlocked("The route planning deadline expired")
         if path and live_path_clear(points, pose, path, radii):
             end = path[-1].end
             return Waypoint(end.x, end.y, end.yaw, radius=26), abs(yaw_delta(end.yaw, pose.yaw)) > math.pi/4, path
@@ -472,7 +474,7 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
                        points: np.ndarray, deadline: float, *, gate_count: int) -> CourseWindow:
     if time.monotonic() >= deadline:
         raise TrialBlocked("The route planning deadline expired")
-    target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points)
+    target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points, deadline=deadline)
     observed = map_points(points, pose)
     next_gate = first_gate + 1
     limited_by = ""
@@ -482,7 +484,8 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             break
         end = path[-1].end
         try:
-            next_target, turning, suffix = plan_course_gate(grid, end, gates, index, radii, lidar_points(observed, end))
+            next_target, turning, suffix = plan_course_gate(grid, end, gates, index, radii, lidar_points(observed, end),
+                                                           deadline=deadline)
         except TrialBlocked as error:
             limited_by = str(error)
             break

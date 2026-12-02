@@ -4,6 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=MTX_MOQ=false
 EnvironmentFile=/etc/a733-camera.env
 ExecStart=/usr/local/bin/mediamtx /etc/mediamtx.yml
 Restart=on-failure

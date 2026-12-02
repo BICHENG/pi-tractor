@@ -373,6 +373,8 @@ journalctl -u mediamtx -n 80 --no-pager
 '@ | python tools/opi.py remote
 ```
 
+MediaMTX v1.19.2 默认会启动 MoQ。若日志出现 `failed to find any PEM data in certificate input`，MoQ 的证书错误会让视频服务退出。项目的 systemd 服务设置 `MTX_MOQ=false`，相机继续使用 WebRTC 和 RTSP。[MediaMTX v1.19.2 配置](https://github.com/bluenviron/mediamtx/blob/v1.19.2/mediamtx.yml)
+
 如果 `webrtc_page=fail`，检查浏览器能否打开：
 
 ```text

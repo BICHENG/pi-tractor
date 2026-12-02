@@ -494,6 +494,20 @@ class LidarNavigationTest(unittest.TestCase):
                     self.assertEqual({call.args[1] for call in runner.drive.call_args_list}, {530})
                 runner.halt.assert_called_once()
 
+    def test_verified_finish_stops_before_refreshing_motor_command(self):
+        target = move(self.pose, 300, 0)
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+        runner.passage = Waypoint(target.x, target.y, target.yaw)
+        state = {"measured_encoder_rate": 530, "count": 850}
+        runner.next_scan = Mock(return_value=(np.empty((0, 2)), state, time.monotonic() + .16))
+        runner.drive, runner.halt = Mock(), Mock()
+        finish = Mock(return_value=True)
+        self.assertIsNone(runner.follow([Primitive(target, 300, 0)], on_progress=finish))
+        finish.assert_called_once_with(self.pose, state)
+        runner.drive.assert_not_called()
+        runner.halt.assert_called_once_with(hold_steering=True)
+
     def test_speed_calibration_rejects_a_changed_chassis_and_unmeasured_rates(self):
         with TemporaryDirectory() as directory:
             chassis = Path(directory) / "chassis.ini"

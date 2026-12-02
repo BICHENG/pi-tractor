@@ -928,11 +928,16 @@ def run(args: argparse.Namespace) -> int:
             record("course_gate", index=route.index, total=len(route.gates), count=state["count"])
     lap.route = route
 
-    def record_gate(pose, chassis):
+    finish_crossed = False
+
+    def record_gate(pose, chassis) -> bool:
+        nonlocal finish_crossed
         if route.advance(pose):
             record("course_gate", index=route.index, total=len(route.gates), count=chassis["count"])
-        if preview.lap_crossing_ms is None and route.index == len(route.gates) and lap.done(pose):
+        if not finish_crossed and route.index == len(route.gates) and lap.done(pose):
+            finish_crossed = True
             preview.crossed_lap()
+        return finish_crossed
 
     if loaded:
         evidence.observe(runner.pose, samples)
@@ -962,7 +967,7 @@ def run(args: argparse.Namespace) -> int:
         for index in count():
             if time.monotonic() >= end:
                 raise TrialBlocked("The recorded lap reached its time limit")
-            if lap.done(runner.pose):
+            if finish_crossed or lap.done(runner.pose):
                 status = "lap_completed"
                 lap.turns = max(4, lap.turns)
                 preview.crossed_lap()
@@ -1093,7 +1098,7 @@ def run(args: argparse.Namespace) -> int:
                 record_gate(runner.pose, state)
             advance = previous_count - state["count"] if reversing else state["count"] - previous_count
             active_count = None
-            if stop_kind == "waypoint" and lap.done(runner.pose):
+            if stop_kind == "waypoint" and (finish_crossed or lap.done(runner.pose)):
                 stop_kind = "finish"
             if advance >= 12 or stop_reason is not None:
                 preview.note_stop(stop_kind, stop_reason, moved=advance >= 12)

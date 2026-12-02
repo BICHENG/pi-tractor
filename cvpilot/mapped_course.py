@@ -334,6 +334,7 @@ class FieldRun:
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
                on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> str | None:
+        """Follow the planned arcs until the target or a finish confirmed by on_progress."""
         samples = [self.pose]
         stations = [0.0]
         commands = [path[0].steer]
@@ -362,8 +363,8 @@ class FieldRun:
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result
-                if on_progress is not None:
-                    on_progress(self.pose, state)
+                if on_progress is not None and on_progress(self.pose, state) is True:
+                    return None
                 if continuation is not None:
                     if more := continuation(self.pose, points):
                         self.passage, steps, terminal = more

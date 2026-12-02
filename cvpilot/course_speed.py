@@ -95,7 +95,7 @@ class SpeedCalibration:
     def eligible(self, stations, curvatures, index, *, error, tracking, heading, seconds_left):
         remaining = stations[-1] - stations[index]
         for band in reversed(self.bands):
-            if band.target == HIGH_RATE:
+            if band.target >= HIGH_RATE:
                 if error > 16 or tracking > 15 or heading > math.radians(5) or seconds_left < .08:
                     continue
             elif band.target > 1000 and (error > 25 or seconds_left < .05):

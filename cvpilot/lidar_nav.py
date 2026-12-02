@@ -435,7 +435,8 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
                     continue
                 first_band = band is calibration.bands[0]
                 preview = max(travel, band.stopping if first_band else band.preview)
-                trusted = runner.registration_full_support or (has_high_band and band.target <= 1000)
+                medium_pose = 1000 < band.target <= 1500 and runner.registration_valid
+                trusted = runner.registration_full_support or medium_pose or (has_high_band and band.target <= 1000)
                 if band.target <= speed_ceiling and (first_band or (trusted and not slow)) and clear(preview, steer):
                     rate, travel = band.target, preview
                     break

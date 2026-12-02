@@ -166,6 +166,28 @@ class LidarNavigationTest(unittest.TestCase):
         runner.feasible.side_effect = lambda points, travel, steer, margin: travel <= 180
         self.assertEqual(local_drive(runner, points, 0, state, time.monotonic() + .15, rolling)[1], 530)
 
+    def test_valid_partial_pose_can_use_medium_speed(self):
+        runner = Mock(radii=TURN_RADII, registration_valid=True, registration_full_support=False,
+                      registration_error_mm=12, previous_steer=0)
+        runner.feasible.return_value = True
+        points = np.empty((0, 2))
+        state = {"measured_encoder_rate": 0, "target_encoder_rate": 0}
+        calibration = SpeedCalibration((SpeedBand(1000, 1400, 55, 1/345),
+                                        SpeedBand(1500, 1800, 70, 1/345),
+                                        SpeedBand(2000, 2350, 125, 1/850)))
+
+        def rate():
+            return local_drive(runner, points, 0, state, time.monotonic() + .2, calibration,
+                               lateral_error_mm=0, heading_error=0)[1]
+
+        self.assertEqual(rate(), 1500)
+        runner.registration_valid = False
+        runner.registration_error_mm = math.inf
+        self.assertEqual(rate(), 1000)
+        runner.registration_valid = runner.registration_full_support = True
+        runner.registration_error_mm = 12
+        self.assertEqual(rate(), 2000)
+
     def test_high_speed_keeps_curvature_limited_correction_while_slowing(self):
         calibration = SpeedCalibration((SpeedBand(530, 950, 35, 1/345),
                                         SpeedBand(1000, 1450, 55, 1/345),

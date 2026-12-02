@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
@@ -169,7 +170,55 @@ class MapPreview:
         self.path = []
         self.status = "parked"
         self.next_publish = 0.0
+        self.started_at: float | None = None
+        self.ended_at: float | None = None
+        self.lap_crossing_ms: int | None = None
+        self.lap_ms: int | None = None
+        self.whole_lap = False
+        self.speed = deque(maxlen=1500)
+        self.stop_counts = {"planned": 0, "protection": 0}
+        self.last_stop = None
         self.update_grid(evidence)
+
+    def start_run(self, state: dict, *, whole_lap: bool) -> None:
+        self.started_at = time.monotonic()
+        self.whole_lap = whole_lap
+        self.sample_chassis(state)
+
+    def elapsed_ms(self, now: float) -> int:
+        assert self.started_at is not None
+        return round(1000 * ((self.ended_at if self.ended_at is not None else now) - self.started_at))
+
+    def sample_chassis(self, state: dict, *, force: bool = False) -> None:
+        if self.started_at is None or self.ended_at is not None or state.get("status") != "ok":
+            return
+        target, measured = state.get("target_encoder_rate"), state.get("measured_encoder_rate")
+        if not all(isinstance(value, (float, int)) and math.isfinite(value) for value in (target, measured)):
+            return
+        elapsed = self.elapsed_ms(time.monotonic())
+        target, measured = round(target), round(measured)
+        if force or not self.speed or elapsed - self.speed[-1][0] >= 200 or target != self.speed[-1][1]:
+            self.speed.append((elapsed, target, measured))
+
+    def note_stop(self, kind: str, reason: str | None = None, *, moved: bool = False) -> None:
+        if self.started_at is None:
+            return
+        if moved and kind in ("waypoint", "reverse"):
+            self.stop_counts["planned"] += 1
+        if moved and kind in ("replan", "blocked"):
+            self.stop_counts["protection"] += 1
+        self.last_stop = {"kind": kind, "reason": reason, "elapsed_ms": self.elapsed_ms(time.monotonic())}
+
+    def crossed_lap(self) -> None:
+        if self.started_at is not None and self.whole_lap and self.lap_crossing_ms is None:
+            self.lap_crossing_ms = self.elapsed_ms(time.monotonic())
+
+    def finish_run(self, *, completed: bool = False) -> None:
+        if self.started_at is not None and self.ended_at is None:
+            if completed:
+                self.crossed_lap()
+                self.lap_ms = self.lap_crossing_ms
+            self.ended_at = time.monotonic()
 
     def update_grid(self, evidence: CourseEvidence) -> None:
         iy, ix = np.nonzero(evidence.values)
@@ -207,6 +256,13 @@ class MapPreview:
             "trace": [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in sample],
             "planned": self.path if self.status == "running" else [],
         }
+        if self.started_at is not None:
+            route = self.lap.route
+            payload["run"] = {
+                "elapsed_ms": self.elapsed_ms(now), "lap_ms": self.lap_ms,
+                "gates": [route.index, len(route.gates)] if route is not None else None,
+                "stops": self.stop_counts, "last_stop": self.last_stop, "speed": list(self.speed),
+            }
         body = json.dumps(payload, separators=(",", ":"))
         for path in (self.live_path, self.saved_path) if checkpoint else (self.live_path,):
             try:
@@ -756,13 +812,15 @@ def run(args: argparse.Namespace) -> int:
         evidence.observe(seed, samples)
     grid = evidence.grid()
     preview = MapPreview(evidence, lap)
+    timing_from_start = args.new_lap or (lap.turns == 0 and route_index == 0 and len(lap.trace) == 1)
 
     def on_pose(pose: Pose) -> None:
         lap.add(pose)
-        if args.execute:
+        if preview.started_at is not None:
             preview.publish(pose)
 
-    runner = FieldRun(grid, Waypoint(seed.x, seed.y, seed.yaw), on_pose=on_pose)
+    runner = FieldRun(grid, Waypoint(seed.x, seed.y, seed.yaw), on_pose=on_pose,
+                      on_state=preview.sample_chassis if args.execute else None)
     calibration = None
     if args.speed_calibration is not None or DEFAULT_CALIBRATION.is_file():
         try:
@@ -805,6 +863,8 @@ def run(args: argparse.Namespace) -> int:
     def record_gate(pose, chassis):
         if route.advance(pose):
             record("course_gate", index=route.index, total=len(route.gates), count=chassis["count"])
+        if preview.lap_crossing_ms is None and route.index == len(route.gates) and lap.done(pose):
+            preview.crossed_lap()
 
     if loaded:
         evidence.observe(runner.pose, samples)
@@ -816,11 +876,16 @@ def run(args: argparse.Namespace) -> int:
     scanner = None
     if args.execute:
         runner.lock()
-        preview.status = "running"
+        at_home = math.hypot(runner.pose.x - lap.home.x, runner.pose.y - lap.home.y) <= 25
+        preview.start_run(state, whole_lap=timing_from_start and at_home)
+        preview.status = "planning"
+        preview.publish(runner.pose)
         scanner = Thread(target=keep_lidar_running, args=(scanner_stop,), daemon=True)
         scanner.start()
     end = time.monotonic() + args.seconds
     planner = None
+    active_count = None
+    terminal_stop = None
     try:
         if args.execute and route is not None:
             planner = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
@@ -832,6 +897,7 @@ def run(args: argparse.Namespace) -> int:
             if lap.done(runner.pose):
                 status = "lap_completed"
                 lap.turns = max(4, lap.turns)
+                preview.crossed_lap()
                 record("lap_completed", turns=lap.turns, pose=[runner.pose.x, runner.pose.y, runner.pose.yaw])
                 return 0
             if route is not None and route.index == len(route.gates):
@@ -918,7 +984,9 @@ def run(args: argparse.Namespace) -> int:
                 if not stationary(now) or now["count"] != state["count"]:
                     raise TrialBlocked("The vehicle moved before the first waypoint")
             previous_count = state["count"]
+            active_count = previous_count
             reversing = path[0].travel < 0
+            stop_kind, stop_reason = ("reverse" if reversing else "waypoint"), None
             continuation = None
             try:
                 if reversing:
@@ -928,10 +996,12 @@ def run(args: argparse.Namespace) -> int:
                         lap.reverse_seconds = spent + reverse_time + .03
                         evidence.save(args.map, lap, runner.pose, status)
 
-                    elapsed = runner.reverse(path[0], brake_mm=REVERSE_BRAKE_MM, max_seconds=reverse_time, margin=LIVE_CLEARANCE_MM,
-                                             before_drive=reserve_reverse_time)
+                    elapsed, stop_reason = runner.reverse(path[0], brake_mm=REVERSE_BRAKE_MM, max_seconds=reverse_time,
+                                                          margin=LIVE_CLEARANCE_MM, before_drive=reserve_reverse_time)
                     lap.reverse_seconds = spent + elapsed
-                    if route is None:
+                    if stop_reason is not None:
+                        stop_kind = "replan"
+                    elif route is None:
                         pending = target, corner
                 else:
                     if window is not None and planner is not None and window.next_gate < len(route.gates):
@@ -943,7 +1013,8 @@ def run(args: argparse.Namespace) -> int:
                                   on_progress=record_gate if route is not None else None, continuation=continuation,
                                   speed_calibration=calibration if route is not None else None)
             except TrialBlocked as error:
-                record("replan", reason=str(error))
+                stop_kind, stop_reason = "replan", str(error)
+                record("replan", reason=stop_reason)
             finally:
                 if continuation is not None:
                     continuation.close()
@@ -953,6 +1024,11 @@ def run(args: argparse.Namespace) -> int:
             if route is not None:
                 record_gate(runner.pose, state)
             advance = previous_count - state["count"] if reversing else state["count"] - previous_count
+            active_count = None
+            if stop_kind == "waypoint" and lap.done(runner.pose):
+                stop_kind = "finish"
+            if advance >= 12 or stop_reason is not None:
+                preview.note_stop(stop_kind, stop_reason, moved=advance >= 12)
             if advance < 12:
                 failures += 1
                 if failures >= 2:
@@ -961,8 +1037,12 @@ def run(args: argparse.Namespace) -> int:
                 failures = 0
             evidence.save(args.map, lap, runner.pose, status)
             preview.publish(runner.pose, checkpoint=True)
-    except (TrialBlocked, OSError):
-        status = "blocked"
+    except (TrialBlocked, OSError, KeyboardInterrupt) as error:
+        if isinstance(error, KeyboardInterrupt):
+            terminal_stop = "interrupted", None
+        else:
+            status = "blocked"
+            terminal_stop = "blocked", str(error)
         raise
     finally:
         scanner_stop.set()
@@ -976,11 +1056,22 @@ def run(args: argparse.Namespace) -> int:
                 while not stationary(stopped) and time.monotonic() < until:
                     time.sleep(.045)
                     stopped = runner.state()
-                record("final_state", parked=stationary(stopped), count=stopped["count"])
+                parked = stationary(stopped)
+                record("final_state", parked=parked, count=stopped["count"])
+                preview.sample_chassis(stopped, force=True)
+                if not parked:
+                    status = "blocked"
+                    terminal_stop = "blocked", "Chassis did not come to a confirmed stop"
+                if terminal_stop is not None:
+                    moved = active_count is not None and abs(stopped["count"] - active_count) >= 12
+                    preview.note_stop(*terminal_stop, moved=parked and moved)
+                preview.finish_run(completed=status == "lap_completed")
             if args.execute or not loaded:
                 evidence.save(args.map, lap, runner.pose, status)
                 preview.status = status
                 preview.publish(runner.pose, checkpoint=True)
+            if args.execute and not parked:
+                raise TrialBlocked("Chassis did not come to a confirmed stop")
         finally:
             if planner is not None:
                 planner.shutdown(wait=False, cancel_futures=True)
@@ -1012,3 +1103,6 @@ if __name__ == "__main__":
     except (TrialBlocked, OSError) as exc:
         record("blocked", reason=str(exc))
         raise SystemExit(1)
+    except KeyboardInterrupt:
+        record("interrupted")
+        raise SystemExit(130)

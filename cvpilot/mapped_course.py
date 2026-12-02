@@ -131,17 +131,18 @@ def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points,
 
 
 class FieldRun:
-    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None):
+    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None, on_state=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
         from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
 
         self.grid, self.passage = grid, passage
         self.registration = Registration(grid)
         self.control = VehicleIO(control_priority=FIELD_CONTROL_PRIORITY)
-        self.state = lambda: json.loads(reply_json(daemon_request("state")))
+        self._read_state = lambda: json.loads(reply_json(daemon_request("state")))
         self.ws_frame, self.ws_recv = ws_frame, ws_recv
         self.pose = Pose(-AXLE_TO_LIDAR, 0, 0)
         self.on_pose = on_pose
+        self.on_state = on_state
         self.scan = None
         self.radii = radii
         self.seq = -1
@@ -162,6 +163,12 @@ class FieldRun:
             "gamma": servo.getfloat("steering_gamma"), "left_raw": servo.getfloat("steering_left_limit"),
             "right_raw": servo.getfloat("steering_right_limit"), "reverse": servo.getboolean("steering_direction_revert"),
         }
+
+    def state(self) -> dict:
+        state = self._read_state()
+        if self.on_state is not None:
+            self.on_state(state)
+        return state
 
     def next_scan(self, deadline: float, *, require_clear: bool = True,
                   parked_reference: tuple[Pose, int] | None = None) -> tuple[np.ndarray, dict, float] | None:
@@ -210,6 +217,8 @@ class FieldRun:
             state = self.ws_recv(sock)
             if not state.get("control_owner") or state.get("target_encoder_rate") != 0:
                 raise TrialBlocked("Chassis did not acknowledge zero output")
+            if self.on_state is not None:
+                self.on_state(state)
             return state
 
         if hold_steering and self.previous_steer:
@@ -281,6 +290,8 @@ class FieldRun:
         action = self.control.set_control(request, rate * 100 / self.max_rate, valid_until=valid_until)
         if action.expired or self.control.command_feedback is None:
             raise TrialBlocked("Drive deadline expired or the control lease was revoked")
+        if self.on_state is not None:
+            self.on_state(self.control.command_feedback)
         self.previous_steer = steer
 
     def feasible(self, points, travel, steer, *, margin: float = 0, departing_rear: bool = False) -> bool:
@@ -291,7 +302,7 @@ class FieldRun:
                          and rear_clearance_exit(points, travel, steer, radii, margin))))
 
     def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S, margin: float = 0,
-                before_drive=None) -> float:
+                before_drive=None) -> tuple[float, str | None]:
         if primitive.travel >= 0 or abs(primitive.travel) > REVERSE_DISTANCE_MM:
             raise TrialBlocked("Reverse primitive exceeds its distance budget")
         points, state = self.settle()
@@ -305,11 +316,13 @@ class FieldRun:
         duration = min(REVERSE_COMMAND_S, max_seconds)
         expires = start + duration
         actual = 0.0
+        reason = None
         record("reverse_begin", planned_mm=length, maximum_command_s=duration)
         try:
             while time.monotonic() < expires:
                 result = self.next_scan(min(expires, time.monotonic() + .145))
                 if result is None:
+                    reason = "Reverse command limit reached" if time.monotonic() >= expires else "LiDAR sweeps timed out"
                     break
                 points, state, valid = result
                 actual = (origin - state["count"]) / COUNTS_PER_MM
@@ -321,21 +334,25 @@ class FieldRun:
                 stopping_room = max(10, brake_mm)
                 lookahead = min(longest, max(35, length + stopping_room - actual))
                 if not self.feasible(points, -lookahead, primitive.steer, margin=margin):
-                    record("reverse_interrupted", reason="Live clearance changed")
+                    reason = "Live clearance changed"
                     break
                 self.drive(primitive.steer, -REVERSE_RATE, min(valid, expires))
+            else:
+                reason = "Reverse command limit reached"
         except TrialBlocked as error:
             if before_drive is None:
                 raise
-            record("reverse_interrupted", reason=str(error))
+            reason = str(error)
         finally:
             self.halt()
+        if reason is not None:
+            record("reverse_interrupted", reason=reason)
         elapsed = time.monotonic() - start
         _, final = self.settle(require_clear=before_drive is None)
         record("reverse_stopped", commanded_s=round(elapsed, 3),
                travel_mm=round((origin - final["count"]) / COUNTS_PER_MM),
                stopped=stationary(final))
-        return elapsed
+        return elapsed, reason
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
                on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> None:

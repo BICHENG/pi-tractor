@@ -21,7 +21,8 @@ if HAS_VISION_LIBRARIES:
     from course_route import CourseGate, CourseRoute
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
-    from lidar_nav import CourseContinuation, CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
+    from lidar_nav import (CourseContinuation, CourseEvidence, Lap, MapPreview, Waypoint, forward_sweep, get_plan,
+                           plan_course_window, refresh_saved_clearance)
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, live_arc_clear, rear_clearance_exit
 
 
@@ -122,6 +123,7 @@ class LidarNavigationTest(unittest.TestCase):
     def test_forward_stop_centers_steering_after_the_encoder_stops(self):
         runner = FieldRun.__new__(FieldRun)
         runner.claimed, runner.control = True, Mock()
+        runner.on_state = Mock()
         runner.previous_steer = .4
         runner.steering_limits = dict(gamma=1, left_raw=1, right_raw=1, reverse=False)
         runner.ws_frame = lambda message: message
@@ -135,6 +137,48 @@ class LidarNavigationTest(unittest.TestCase):
         messages = [call.args[0] for call in runner.control.sock.sendall.call_args_list]
         self.assertEqual([message["steering"] for message in messages], [.4, .4, .4, .4, 0])
         self.assertEqual([message["target_encoder_rate"] for message in messages], [0, 0, 0, 0, 0])
+        self.assertEqual(runner.on_state.call_count, 5)
+
+    def test_map_checkpoint_includes_measured_speed_stops_and_whole_lap_time(self):
+        pose = Pose(0, 0, 0)
+        evidence = CourseEvidence(np.full((6, 6), -1, dtype=np.int8), (0, 0))
+        preview = MapPreview(evidence, Lap(pose, 0, 1))
+        state = {"status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0}
+        now = 100.
+        with TemporaryDirectory() as directory, patch("lidar_nav.time.monotonic", side_effect=lambda: now):
+            preview.live_path = Path(directory) / "live.json"
+            preview.saved_path = Path(directory) / "saved.json"
+            preview.start_run(state, whole_lap=True)
+            now = 100.05
+            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=250))
+            now = 100.30
+            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=620))
+            now = 101.
+            preview.note_stop("waypoint", moved=True)
+            preview.note_stop("replan", "Live clearance changed", moved=True)
+            preview.note_stop("blocked", "No verified departure", moved=False)
+            now = 103.50
+            preview.crossed_lap()
+            now = 103.90
+            preview.sample_chassis(state, force=True)
+            preview.finish_run(completed=True)
+            now = 105.
+            preview.status = "lap_completed"
+            preview.publish(pose, checkpoint=True)
+            data = json.loads(preview.saved_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["run"]["speed"], [[0, 0, 0], [50, 530, 250], [300, 530, 620], [3900, 0, 0]])
+        self.assertEqual(data["run"]["stops"], {"planned": 1, "protection": 1})
+        self.assertEqual(data["run"]["last_stop"], {"kind": "blocked", "reason": "No verified departure", "elapsed_ms": 1000})
+        self.assertEqual((data["run"]["elapsed_ms"], data["run"]["lap_ms"]), (3900, 3500))
+
+    def test_completing_a_resumed_trace_does_not_report_a_whole_lap_time(self):
+        pose = Pose(0, 0, 0)
+        evidence = CourseEvidence(np.full((6, 6), -1, dtype=np.int8), (0, 0))
+        preview = MapPreview(evidence, Lap(pose, 0, 1))
+        preview.start_run({"status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0}, whole_lap=False)
+        preview.crossed_lap()
+        preview.finish_run(completed=True)
+        self.assertIsNone(preview.lap_ms)
 
     def test_clear_straight_can_use_far_goal(self):
         points = np.array([(800, 500)])

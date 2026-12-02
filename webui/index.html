@@ -99,6 +99,7 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 .lidar-view-tabs{display:flex;gap:6px;margin:0 0 12px}
 .lidar-view-tabs button[aria-pressed="true"]{background:#22364b;color:#fff;border-color:#22364b}
 .lidar-map-header{justify-content:space-between;margin-bottom:8px}
+.lidar-map-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:18px}
 #lidarMapStatus[data-state="running"],#lidarMapStatus[data-state="lap_completed"]{color:#166534;background:#f0fdf4;border-color:#bbd9c5}
 #lidarMapStatus[data-state="blocked"]{color:#9a3412;background:#fff7ed;border-color:#fed7aa}
 #lidarMapPlot{display:block;width:100%;height:clamp(335px,68vh,700px);border:1px solid #d1d5db;background:#fff}
@@ -108,6 +109,16 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 .map-key.dot{border-radius:50%}
 .map-key.line,.map-key.dash{width:16px;height:0;border:0;border-top:2px solid var(--map-color)}
 .map-key.dash{border-top-style:dashed}
+.lidar-run{min-width:0;margin:0;border:1px solid #d1d5db;background:#fff;padding:14px}
+.lidar-run h3{font-size:15px;margin:0 0 10px}
+.lidar-run-readout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}
+.lidar-run-readout dt,.lidar-stop-label{color:#566675;font-size:12px}
+.lidar-run-readout dd{margin:3px 0 0;font-size:16px;font-variant-numeric:tabular-nums}
+#lidarSpeedPlot{display:block;width:100%;height:174px}
+.lidar-stop{display:grid;gap:4px;margin:14px 0 0;padding-top:10px;border-top:1px solid #e2e8f0;font-size:13px;overflow-wrap:anywhere}
+.lidar-stop[hidden]{display:none}
+@media(min-width:1010px){.lidar-map-layout:has(.lidar-run:not([hidden])){grid-template-columns:minmax(0,1fr) minmax(280px,31%);align-items:start}}
+@media(max-width:560px){#lidarMapPlot{height:clamp(335px,112vw,540px)}}
 pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-height:180px;overflow:auto;margin:0}
 @media(max-width:860px){.hero{grid-template-columns:1fr}.panel{order:1}.video-grid{order:2}header{align-items:flex-start;flex-direction:column}.readout{grid-template-columns:1fr 1fr}.line{grid-template-columns:1fr}}
 </style>
@@ -287,15 +298,34 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
       <div class="row"><h2>LiDAR 场地地图</h2><span id="lidarMapStatus" class="pill" role="status">等待地图</span></div>
       <span id="lidarMapProgress" class="lidar-stat"></span>
     </div>
-    <canvas id="lidarMapPlot" role="img" aria-label="场地自由区、障碍、规划路线和实车轨迹，坐标单位为米"></canvas>
-    <ul class="lidar-map-legend" aria-label="地图图例">
-      <li><span class="map-key" style="--map-color:#dcebea"></span>已观测自由区</li>
-      <li><span class="map-key" style="--map-color:#26384c"></span>障碍与围挡</li>
-      <li><span class="map-key line" style="--map-color:#08678c"></span>实车轨迹</li>
-      <li><span class="map-key dash" style="--map-color:#7558a2"></span>计划路径</li>
-      <li><span class="map-key dot" style="--map-color:#18684c"></span>起点</li>
-      <li><span class="map-key dot" style="--map-color:#ac4e2c"></span>车位与朝向</li>
-    </ul>
+    <div class="lidar-map-layout">
+      <div>
+        <canvas id="lidarMapPlot" role="img" aria-label="场地自由区、障碍、规划路线和实车轨迹，坐标单位为米"></canvas>
+        <ul class="lidar-map-legend" aria-label="地图图例">
+          <li><span class="map-key" style="--map-color:#dcebea"></span>已观测自由区</li>
+          <li><span class="map-key" style="--map-color:#26384c"></span>障碍与围挡</li>
+          <li><span class="map-key line" style="--map-color:#08678c"></span>实车轨迹</li>
+          <li><span class="map-key dash" style="--map-color:#7558a2"></span>计划路径</li>
+          <li><span class="map-key dot" style="--map-color:#18684c"></span>起点</li>
+          <li><span class="map-key dot" style="--map-color:#ac4e2c"></span>车位与朝向</li>
+        </ul>
+      </div>
+      <section id="lidarRun" class="lidar-run" aria-labelledby="lidarSpeedHeading" hidden>
+        <dl class="lidar-run-readout">
+          <div><dt>本次耗时</dt><dd id="lidarRunElapsed">—</dd></div>
+          <div><dt>整圈用时</dt><dd id="lidarRunLap">—</dd></div>
+          <div><dt>区段停车</dt><dd id="lidarRunPlannedStops">—</dd></div>
+          <div><dt>保护停车</dt><dd id="lidarRunProtectionStops">—</dd></div>
+        </dl>
+        <h3 id="lidarSpeedHeading">编码器速度（cnt/s）</h3>
+        <canvas id="lidarSpeedPlot" role="img" aria-label="编码器目标与实测速度随时间变化"></canvas>
+        <ul class="lidar-map-legend" aria-label="速度图例">
+          <li><span class="map-key dash" style="--map-color:#7558a2"></span>目标</li>
+          <li><span class="map-key line" style="--map-color:#08678c"></span>实测</li>
+        </ul>
+        <p id="lidarRunStop" class="lidar-stop" hidden><span class="lidar-stop-label">最近停车</span><span id="lidarRunStopReason"></span></p>
+      </section>
+    </div>
   </div>
   <div id="lidarScanView" hidden>
   <div class="lidar-toolbar">
@@ -997,6 +1027,7 @@ function syncLidarPreview(){
   }
   if(lidarViewVisible("map")){
     drawLidarMap();
+    drawLidarSpeed();
     if(!lidarMapTimer && !lidarMapRequest) pollLidarMap();
   }else{
     clearTimeout(lidarMapTimer);
@@ -1132,6 +1163,106 @@ function setLidarMapStatus(state){
     status.textContent = labels[state] || labels.waiting;
   }
 }
+function lidarDuration(ms){
+  if(!Number.isFinite(ms)) return "—";
+  const tenths = Math.round(ms/100), minutes = Math.floor(tenths/600);
+  const seconds = ((tenths%600)/10).toFixed(1);
+  return minutes ? `${minutes} 分 ${seconds.padStart(4, "0")} 秒` : `${seconds} 秒`;
+}
+function updateLidarRun(){
+  const run = lidarMap?.run;
+  $("lidarRun").hidden = !run;
+  if(!run) return;
+  text("lidarRunElapsed", lidarDuration(run.elapsed_ms));
+  text("lidarRunLap", lidarDuration(run.lap_ms));
+  text("lidarRunPlannedStops", run.stops?.planned ?? "—");
+  text("lidarRunProtectionStops", run.stops?.protection ?? "—");
+  const stop = run.last_stop;
+  $("lidarRunStop").hidden = !stop;
+  if(stop){
+    const kinds = {waypoint:"区段结束", reverse:"倒车结束", finish:"通过终点", interrupted:"运行中止"};
+    const names = {
+      "Live clearance requires a new forward path":"前进路线的净空不足",
+      "Live clearance changed":"实时净空变化",
+      "Reverse command limit reached":"倒车达到时间上限",
+      "Live LiDAR blocks the route segment start":"雷达检测到起步净空不足",
+      "Live LiDAR blocks the parked footprint":"雷达检测到停位净空不足",
+      "The saved map blocks the parked footprint":"停位轮廓与地图中的障碍重叠",
+      "The localized footprint is blocked in the current map":"当前车身轮廓与地图中的障碍重叠",
+      "Live LiDAR could not register to the map":"雷达定位失效",
+      "LiDAR sweeps timed out":"雷达扫描超时",
+      "The planned motion is blocked by the current LiDAR view":"雷达检测到计划路线受阻",
+      "The next route segment is unavailable within stopping distance":"制动距离内未能接上下一段路线",
+      "The route planning deadline expired":"路线规划超时",
+      "The recorded lap reached its time limit":"本次运行超时",
+      "No swept path through the next two saved course gates":"下一段找不到足够净空的路径",
+      "A local stop input changed":"本地停车信号触发",
+    };
+    text("lidarRunStopReason", names[stop.reason] || stop.reason || kinds[stop.kind] || "保护停车");
+    $("lidarRunStopReason").title = stop.reason || "";
+  }
+}
+function drawLidarSpeed(){
+  if(!lidarViewVisible("map") || !lidarMap?.run) return;
+  const canvas = $("lidarSpeedPlot"), {width, height} = canvas.getBoundingClientRect();
+  if(width < 100 || height < 60) return;
+  const ctx = canvas.getContext("2d"), dpr = Math.min(devicePixelRatio || 1, 2);
+  const pixelWidth = Math.round(width*dpr), pixelHeight = Math.round(height*dpr);
+  if(canvas.width !== pixelWidth || canvas.height !== pixelHeight){
+    canvas.width = pixelWidth; canvas.height = pixelHeight;
+  }
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,width,height);
+  ctx.font = "11px system-ui, sans-serif";
+  const samples = lidarMap.run.speed;
+  if(!samples?.length){
+    ctx.fillStyle = "#566675";
+    ctx.textAlign = "center";
+    ctx.fillText("等待编码器数据", width/2, height/2);
+    return;
+  }
+  let min = 0, max = 0;
+  for(const [, target, measured] of samples){
+    min = Math.min(min, target, measured); max = Math.max(max, target, measured);
+  }
+  const step = Math.max(250, Math.ceil((max-min)/1000)*250);
+  const low = Math.floor(min/step)*step, high = Math.max(step,Math.ceil(max/step)*step);
+  const start = samples[0][0], end = Math.max(start+1000, lidarMap.run.elapsed_ms, samples.at(-1)[0]);
+  const left = 41, top = 11, right = width-8, bottom = height-23;
+  const x = t => left + (right-left)*(t-start)/(end-start);
+  const y = v => bottom - (bottom-top)*(v-low)/(high-low);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#566675";
+  ctx.lineWidth = 1;
+  for(let value=low; value<=high; value+=step){
+    const yy = y(value);
+    ctx.strokeStyle = value === 0 ? "#8b9aab" : "#e2e8f0";
+    ctx.beginPath(); ctx.moveTo(left,yy); ctx.lineTo(right,yy); ctx.stroke();
+    ctx.fillText(value, left-5, yy+4);
+  }
+  ctx.textAlign = "center";
+  for(let i=0; i<4; i++){
+    const t = start + (end-start)*i/3;
+    const label = `${(t/1000).toFixed(end-start < 15000 ? 1 : 0).replace(/\.0$/, "")} 秒`;
+    ctx.fillText(label, Math.min(right-ctx.measureText(label).width/2,x(t)), height-5);
+  }
+  for(const [column, color, dashed] of [[1,"#7558a2",true],[2,"#08678c",false]]){
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 1.75;
+    ctx.setLineDash(dashed ? [4,3] : []);
+    ctx.beginPath();
+    samples.forEach(([t], i) => {
+      if(i === 0 || t-samples[i-1][0] > 400) ctx.moveTo(x(t),y(samples[i][column]));
+      else {
+        if(dashed) ctx.lineTo(x(t),y(samples[i-1][column]));
+        ctx.lineTo(x(t),y(samples[i][column]));
+      }
+    });
+    ctx.stroke();
+    const last = samples.at(-1);
+    ctx.beginPath(); ctx.arc(x(last[0]),y(last[column]),2.4,0,Math.PI*2); ctx.fill();
+  }
+  ctx.setLineDash([]);
+}
 async function pollLidarMap(){
   lidarMapTimer = 0;
   const request = new AbortController();
@@ -1146,8 +1277,11 @@ async function pollLidarMap(){
     if(data.updated_ms !== lidarMap?.updated_ms){
       lidarMap = data.grid ? data : null;
       lidarMapRaster = lidarMap ? rasterLidarMap(data.grid) : null;
-      text("lidarMapProgress", lidarMapRaster ? `已通过 ${data.turns} 个弯 · ${data.laps} 圈` : "");
+      const gates = data.run?.gates;
+      text("lidarMapProgress", lidarMapRaster ? `已通过 ${data.turns} 个弯 · ${data.laps} 圈${gates ? ` · 检查点 ${gates[0]}/${gates[1]}` : ""}` : "");
+      updateLidarRun();
       drawLidarMap();
+      drawLidarSpeed();
     }
     if(data.status === "running" || data.status === "planning") next = 330;
     const maxAge = data.status === "planning" ? 30000 : 5000;
@@ -1643,6 +1777,7 @@ window.addEventListener("blur", pageStop);
 window.addEventListener("resize", drawCvOverlay);
 window.addEventListener("resize", drawLidar);
 window.addEventListener("resize", drawLidarMap);
+window.addEventListener("resize", drawLidarSpeed);
 window.addEventListener("hashchange", openLidarLink);
 document.addEventListener("visibilitychange", () => { if(document.hidden) pageStop(); syncLidarPreview(); });
 window.addEventListener("beforeunload",()=>{try{if(controlState==="manual"&&ws&&ws.readyState===1)ws.send(JSON.stringify({stop:true})); if(controlState==="semi") sendCv({manual_target_cnt_s:0})}catch(e){}});

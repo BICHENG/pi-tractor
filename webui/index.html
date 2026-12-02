@@ -699,26 +699,45 @@ function send(payload, then){
   connect();
   return false;
 }
-function request(payload){
-  return new Promise(resolve=>{
-    if(!send(payload, resolve)) resolve({status:"error",error:"ws_not_ready"});
+const replyTimeoutMs = 8000;
+function waitForReply(issue, onTimeout){
+  return new Promise(resolve => {
+    const deadline = setTimeout(() => {
+      resolve({status:"error",error:"ws_timeout"});
+      onTimeout?.();
+    }, replyTimeoutMs);
+    issue(reply => {clearTimeout(deadline);resolve(reply)});
   });
 }
+function replyError(reply, fallback){
+  return reply.error === "ws_timeout" ? "板端响应超时，请重新读取。" : reply.error || fallback;
+}
+function request(payload){
+  const transport = ws;
+  return waitForReply(resolve => {
+    if(!send(payload, resolve)) resolve({status:"error",error:"ws_not_ready"});
+  }, () => transport?.close());
+}
 function testControl(){
-  let sock, pending = [];
+  const sock = new WebSocket(wsUrl()), pending = [];
+  const close = () => {try{sock.close()}catch(e){}};
   const ready = new Promise(resolve=>{
-    sock = new WebSocket(wsUrl());
-    sock.onopen = () => resolve("");
-    sock.onerror = () => resolve("ws_not_ready");
-    sock.onclose = () => { resolve("ws_closed"); while(pending.length) pending.shift()({status:"error",error:"ws_closed"}); };
+    const deadline = setTimeout(() => {resolve("ws_timeout");close()}, replyTimeoutMs);
+    const finish = error => {clearTimeout(deadline);resolve(error)};
+    sock.onopen = () => finish("");
+    sock.onerror = () => finish("ws_not_ready");
+    sock.onclose = () => { finish("ws_closed"); while(pending.length) pending.shift()({status:"error",error:"ws_closed"}); };
     sock.onmessage = ev => pending.shift()?.(JSON.parse(ev.data));
   });
   async function ask(payload){
     const error = await ready;
     if(error || sock.readyState !== 1) return {status:"error",error:error || "ws_closed"};
-    return new Promise(resolve=>{ pending.push(resolve); sock.send(JSON.stringify(payload)); });
+    return waitForReply(resolve => {
+      pending.push(resolve);
+      sock.send(JSON.stringify(payload));
+    }, close);
   }
-  return {ask, close(){try{sock.close()}catch(e){}}};
+  return {ask, close};
 }
 async function withTestControl(work, claimPayload={control_claim:testPriority}){
   const control = testControl();
@@ -806,7 +825,8 @@ function setPilotProfile(name){
   sendCv({profile:name});
 }
 function cvRequest(payload){
-  return new Promise(resolve=>{
+  const transport = cvWs;
+  return waitForReply(resolve => {
     if(!cvWs || cvWs.readyState !== 1){
       connectCvOverlay();
       resolve({status:"error",error:"cv_ws_not_ready"});
@@ -814,7 +834,7 @@ function cvRequest(payload){
     }
     cvPending.push(resolve);
     cvWs.send(JSON.stringify(payload));
-  });
+  }, () => transport?.close());
 }
 function cvValue(path){
   return path.split(".").reduce((node,key)=>node && node[key], cvConfig);
@@ -885,7 +905,7 @@ async function saveCvConfigField(el){
   $("cvConfigStatus").textContent = "应用中";
   const reply = await cvRequest({config_save:{[el.dataset.key]:value}});
   if(reply.status !== "ok"){
-    $("cvConfigStatus").textContent = reply.error || "保存失败";
+    $("cvConfigStatus").textContent = replyError(reply, "保存失败");
     return;
   }
   cvConfig = reply.config || {};
@@ -919,7 +939,7 @@ async function loadCameraControls(){
   $("cameraStatus").textContent = "读取中";
   const reply = await request({camera_get:true});
   if(reply.status !== "ok"){
-    $("cameraStatus").textContent = reply.error || "读取失败";
+    $("cameraStatus").textContent = replyError(reply, "读取失败");
     return;
   }
   cameraControls = reply.camera_controls || [];
@@ -929,7 +949,7 @@ async function saveCameraControl(el){
   $("cameraStatus").textContent = "应用中";
   const reply = await request({camera_save:{[el.dataset.key]:Number(el.value)}});
   if(reply.status !== "ok"){
-    $("cameraStatus").textContent = reply.error || "保存失败";
+    $("cameraStatus").textContent = replyError(reply, "保存失败");
     return;
   }
   cameraControls = reply.camera_controls || cameraControls;
@@ -943,7 +963,7 @@ async function resetCameraControls(){
   $("cameraStatus").textContent = "恢复中";
   const reply = await request({camera_save:values});
   if(reply.status !== "ok"){
-    $("cameraStatus").textContent = reply.error || "恢复失败";
+    $("cameraStatus").textContent = replyError(reply, "恢复失败");
     return;
   }
   cameraControls = reply.camera_controls || cameraControls;
@@ -1973,6 +1993,7 @@ function steeringCalibrationError(reply){
     steering_center_outside_pulse_range:"脉宽超出当前舵机范围。",
     ws_not_ready:"连接板子后再保存。",
     ws_closed:"板端连接中断，请检查当前中位。",
+    ws_timeout:"板端响应超时，重新连接后请核对当前中位。",
   })[reply?.error] || reply?.error || "操作已结束。";
 }
 async function previewSteeringCenter(){
@@ -2045,7 +2066,7 @@ function renderAdvancedConfig(){
 async function saveConfig(changes, ask=request, {confirmReload=true}={}){
   if(confirmReload && needsConfirm(changes) && !confirm("这次保存会重载内核或要求重启，底盘服务会短暂断开。继续？")) return null;
   const reply = await ask({config_save:changes});
-  if(reply.status !== "ok"){line(reply.error || "保存失败"); return reply}
+  if(reply.status !== "ok"){line(replyError(reply, "保存失败")); return reply}
   configEntries = reply.config || [];
   renderConfig();
   line(`已保存 ${reply.changed || changes.length} 项 · ${Array.isArray(reply.apply) ? reply.apply.map(applyText).join(" / ") : ""}${reply.message ? " · " + reply.message : ""}`);

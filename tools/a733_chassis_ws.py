@@ -170,6 +170,7 @@ def save_camera_controls(payload: Any, env_path: Path = DEFAULT_CAMERA_ENV) -> d
     specs = {item["name"]: item for item in camera_controls(env_path)}
     saved = camera_control_values(env_path)
     device = camera_device(env_path)
+    values: dict[str, int] = {}
     for key, value in payload.items():
         if not re.match(r"^[A-Za-z0-9_]+$", key) or key not in specs:
             raise ValueError(f"camera_unknown={key}")
@@ -177,9 +178,12 @@ def save_camera_controls(payload: Any, env_path: Path = DEFAULT_CAMERA_ENV) -> d
         number = int(float(value))
         if ("min" in spec and number < spec["min"]) or ("max" in spec and number > spec["max"]):
             raise ValueError(f"camera_range={key}")
-        subprocess.run(["v4l2-ctl", "-d", device, "--set-ctrl", f"{key}={number}"], check=True)
-        saved[key] = number
-    write_camera_control_values(saved, env_path)
+        values[key] = number
+    if values:
+        controls = ",".join(f"{key}={value}" for key, value in values.items())
+        subprocess.run(["v4l2-ctl", "-d", device, "--set-ctrl", controls], check=True)
+        saved.update(values)
+        write_camera_control_values(saved, env_path)
     return {"changed": len(payload), "camera_controls": camera_controls(env_path)}
 
 
@@ -1122,7 +1126,7 @@ class WebSocketServer:
     @staticmethod
     def _reload_chassis() -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["env", "A733_WS_RESTART=0", "/root/install_chassis_service.sh"],
+            ["env", "A733_WS_RESTART=0", "A733_CONFIG_ONLY=1", "/root/install_chassis_service.sh"],
             check=True,
             capture_output=True,
             text=True,
@@ -1347,6 +1351,7 @@ def self_check() -> None:
             reload.return_value = done
             result = json.loads(server._dispatch(json.dumps(steering_save), "calibrator"))
             assert result["status"] == "ok" and result["apply"] == ["reload_kernel"]
+            assert "A733_CONFIG_ONLY=1" in reload.call_args.args[0]
             assert config.read_text(encoding="utf-8") == before.decode().replace("center_us = 1500.0", "center_us = 1511")
 
         camera_env = Path(temp_dir) / "a733-camera.env"
@@ -1365,6 +1370,12 @@ def self_check() -> None:
         assert controls[0]["name"] == "brightness"
         assert controls[0]["min"] == -64
         assert controls[1]["saved"] == 24
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, v4l2, "")) as v4l:
+            result = save_camera_controls({"brightness": -10, "contrast": 20}, camera_env)
+            assert result["changed"] == 2
+            assert v4l.call_count == 3
+            assert v4l.call_args_list[1].args[0] == ["v4l2-ctl", "-d", "/dev/video0", "--set-ctrl", "brightness=-10,contrast=20"]
+            assert camera_control_values(camera_env) == {"brightness": -10, "contrast": 20}
     server = WebSocketServer("127.0.0.1", 0, DEFAULT_SOCKET, DEFAULT_STATIC, DEFAULT_CONFIG)
     assert json.loads(server._dispatch(json.dumps({"control_claim": True}), "x"))["status"] == "error"
     assert json.loads(server._dispatch(json.dumps({"control_claim": 100, "motor_pwm": 1}), "x"))["status"] == "error"

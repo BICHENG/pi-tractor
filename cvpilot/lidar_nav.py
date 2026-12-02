@@ -568,12 +568,11 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             distance = math.hypot(gate.pose.x - pose.x, gate.pose.y - pose.y)
             next_gate_only = last == first_gate
             if next_gate_only:
-                spacings = (100, 52) if distance >= 400 else (52,)
+                trials = ((125, 1.55), (100, 2.0), (52, 2.0)) if distance >= 400 else ((52, 2.0),)
             else:
                 # Start rolling on two reachable gates if checking a third would delay departure.
-                spacings = (90,) if last > first_gate + 1 else (90, 52)
-            for spacing in spacings:
-                budget = 2.0 if next_gate_only else (.45 if spacing == 90 else 1.0)
+                trials = ((90, .45),) if last > first_gate + 1 else ((90, .45), (52, 1.0))
+            for spacing, budget in trials:
                 path, _ = plan(grid, pose, GatePassage(gate, grid, radii), radii=radii,
                                step_mm=spacing, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
                                clearance_cost=cost, deadline=min(deadline, time.monotonic() + budget),

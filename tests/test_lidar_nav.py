@@ -430,6 +430,37 @@ class LidarNavigationTest(unittest.TestCase):
                 rolling.prefetch(self.pose, points)
             self.assertEqual(planner.submit.call_args.args[-1], expected)
 
+    def test_controller_rejoins_only_along_a_verified_forward_arc(self):
+        end = move(self.pose, 900, 0)
+        path = [Primitive(end, 900, 0)]
+        wall = np.column_stack((np.full(29, 205), np.arange(-140, 145, 10)))
+        empty = np.empty((0, 2))
+        for offset, cloud, can_rejoin in ((44, empty, True), (44, wall, False), (75, empty, False)):
+            with self.subTest(offset=offset, can_rejoin=can_rejoin), patch("mapped_course.record"):
+                runner = FieldRun.__new__(FieldRun)
+                runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+                runner.previous_steer = 0
+                runner.passage = Waypoint(end.x, end.y, end.yaw, radius=26)
+                deadline = time.monotonic() + 1
+
+                read = Mock(side_effect=[(cloud, {"measured_encoder_rate": 530}, deadline), None])
+                def next_scan(_deadline):
+                    result = read(_deadline)
+                    if result is not None:
+                        runner.pose = Pose(self.pose.x, offset, 0)
+                    return result
+
+                runner.next_scan = next_scan
+                runner.drive, runner.halt = Mock(), Mock()
+                with self.assertRaisesRegex(TrialBlocked, "timed out" if can_rejoin else "Tracking diverged"):
+                    runner.follow(path)
+                if can_rejoin:
+                    self.assertGreater(runner.drive.call_args.args[0], 0)
+                    self.assertEqual(runner.drive.call_args.args[1], 530)
+                else:
+                    runner.drive.assert_not_called()
+                runner.halt.assert_called_once()
+
     def test_short_path_can_finish_while_waiting_only_with_a_clear_braking_arc(self):
         end = move(self.pose, 52, 0)
         path = [Primitive(end, 52, 0)]

@@ -22,6 +22,9 @@ from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
 FORWARD_RATE = 530
 FORWARD_LOOKAHEAD_MM = 55
 TRACK_SAMPLE_MM = 9
+TRACK_LIMIT_MM = 32
+TRACK_REJOIN_MM = 65
+TRACK_REJOIN_LOOKAHEAD_MM = 115
 LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
 REVERSE_COMMAND_S = 0.65
@@ -349,6 +352,7 @@ class FieldRun:
 
         append_steps(path)
         index, cycles = 0, 0
+        rejoining = False
         if deadline is None:
             deadline = time.monotonic() + 32
         try:
@@ -374,7 +378,8 @@ class FieldRun:
                                            + (80*yaw_delta(samples[i].yaw, self.pose.yaw))**2))
                 closest = samples[index]
                 tracking_error = math.hypot(closest.x - x, closest.y - y)
-                if tracking_error > 32:
+                off_path = tracking_error > TRACK_LIMIT_MM
+                if tracking_error > TRACK_REJOIN_MM or (off_path and fixed_steering):
                     raise TrialBlocked("Tracking diverged from the mapped route")
                 measured = float(state["measured_encoder_rate"])
                 remaining = stations[-1] - stations[index] - tracking_error - TRACK_SAMPLE_MM
@@ -399,7 +404,8 @@ class FieldRun:
                         tracking=tracking_error, heading=abs(yaw_delta(self.pose.yaw, closest.yaw)),
                         seconds_left=min(valid, deadline)-time.monotonic())
                     bands = tuple(band for band in eligible
-                                  if self.registration_full_support or band is speed_calibration.bands[0])
+                                  if (self.registration_full_support and not off_path)
+                                  or band is speed_calibration.bands[0])
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 options = []
@@ -422,6 +428,8 @@ class FieldRun:
                     lookahead = FORWARD_LOOKAHEAD_MM
                     if band is not None:
                         lookahead = max(lookahead, min(160, max(request, measured) / COUNTS_PER_MM * .34))
+                    if off_path:
+                        lookahead = max(lookahead, TRACK_REJOIN_LOOKAHEAD_MM)
                     aim_index = bisect_right(stations, stations[index] + lookahead, lo=index + 1) - 1
                     aim = samples[aim_index]
                     dx, dy = aim.x - x, aim.y - y
@@ -433,14 +441,20 @@ class FieldRun:
                     travel = min(lookahead, math.hypot(dx, dy))
                     candidates = (scheduled,) if fixed_steering else (
                         pursuit, scheduled, self.previous_steer, -1, -.65, -.32, 0, .32, .65, 1)
+                    full_sweep = max(checked_travel, travel)
                     # At low speed, the checked braking arc can extend past the waypoint while the suffix is pending.
-                    for sweep in dict.fromkeys((max(checked_travel, travel), checked_travel)):
+                    for sweep in dict.fromkeys((full_sweep,) if off_path else (full_sweep, checked_travel)):
                         for candidate in dict.fromkeys(candidates):
                             if curvature(candidate, self.radii) > curve_limit:
                                 continue
                             if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM):
                                 continue
                             expected = move(self.pose, min(travel, sweep), candidate, self.radii)
+                            if off_path:
+                                end = bisect_right(stations, stations[aim_index] + 45, lo=aim_index + 1)
+                                gap = min(math.hypot(expected.x-p.x, expected.y-p.y) for p in samples[index:end])
+                                if gap > min(TRACK_LIMIT_MM, tracking_error - 8):
+                                    continue
                             alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
                             cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
                                     + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
@@ -450,7 +464,8 @@ class FieldRun:
                     if options:
                         break
                 if not options:
-                    raise TrialBlocked("Live clearance requires a new forward path")
+                    raise TrialBlocked("Tracking diverged from the mapped route" if off_path
+                                       else "Live clearance requires a new forward path")
                 steering = min(options)[1]
                 if speed_calibration is not None:
                     try:
@@ -461,6 +476,9 @@ class FieldRun:
                 if time.monotonic() >= valid_until:
                     continue
                 self.drive(steering, request, valid_until)
+                if off_path and not rejoining:
+                    record("tracking_rejoin", error_mm=round(tracking_error, 1), target_cnt_s=request)
+                rejoining = off_path
                 cycles += 1
                 if cycles == 1 or cycles % 5 == 0:
                     record("forward", x=round(x), y=round(y),

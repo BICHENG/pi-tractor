@@ -645,8 +645,9 @@ class DriveAction:
 
 
 class VehicleIO:
-    def __init__(self, config: dict[str, Any] | None = None):
+    def __init__(self, config: dict[str, Any] | None = None, *, control_priority: int = 0):
         self.sock: Optional[socket.socket] = None
+        self.control_priority = control_priority
         self.current_steer = 0.0
         self.current_speed = 0.0
         self.target_speed = 100
@@ -686,7 +687,7 @@ class VehicleIO:
             if expected not in header:
                 raise RuntimeError("bad websocket accept")
             sock.settimeout(0.2)
-            sock.sendall(ws_frame({"control_claim": 0}))
+            sock.sendall(ws_frame({"control_claim": self.control_priority}))
             self.state = ws_recv(sock)
             self._loopback = ipaddress.ip_address(sock.getpeername()[0]).is_loopback
         except Exception:

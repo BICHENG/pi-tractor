@@ -4,6 +4,7 @@ import base64
 import configparser
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -28,6 +29,7 @@ DEFAULT_CONFIG = Path("/root/config/chassis.ini")
 DEFAULT_CAMERA_ENV = Path("/etc/a733-camera.env")
 DISCOVERY_ORIGIN = "https://bicheng.github.io"
 STEERING_CENTER = ("pwm.steering", "center_us")
+FIELD_CONTROL_PRIORITY = 50
 STEERING_TEST_PRIORITY = 200
 LIDAR_START = bytes.fromhex("54 a0 04 00 00 00 00 5e")
 LIDAR_STOP = bytes.fromhex("54 a1 04 00 00 00 00 4a")
@@ -36,6 +38,7 @@ LIDAR_HEADER = b"\x54\x2c"
 LIDAR_MOUNT_INVERTED = True
 LIDAR_PREVIEW_HEADER = struct.Struct("<4sQHHH")
 LIDAR_PREVIEW_POINT = struct.Struct("<HH")
+LIDAR_COURSE_PROTOCOL = "pi-tractor-course-v1"
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
@@ -427,9 +430,86 @@ class LidarScanDecoder:
                     self.points.append((angle, distance))
 
 
+def lidar_forward_angle(config_path: Path) -> float | None:
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read(config_path, encoding="utf-8")
+        angle = config.getfloat("lidar", "forward_deg", fallback=None)
+    except (ValueError, configparser.Error):
+        return None
+    return angle if angle is not None and 0 <= angle < 360 else None
+
+
+def fit_wall_segments(points: list[tuple[float, float]]) -> Iterator[list[int]]:
+    if len(points) < 9:
+        return
+    count = len(points)
+    cx = sum(x for x, _ in points) / count
+    cy = sum(y for _, y in points) / count
+    xx = sum((x - cx) ** 2 for x, _ in points)
+    yy = sum((y - cy) ** 2 for _, y in points)
+    xy = sum((x - cx) * (y - cy) for x, y in points)
+    a = 0.5 * math.atan2(2 * xy, xx - yy)
+    dx, dy = math.cos(a), math.sin(a)
+    residuals = [abs((x - cx) * dy - (y - cy) * dx) for x, y in points]
+    if max(residuals) > 29:
+        if count >= 18:
+            split = max(range(8, count - 8), key=residuals.__getitem__)
+            yield from fit_wall_segments(points[:split + 1])
+            yield from fit_wall_segments(points[split:])
+        return
+    projections = [(x - cx) * dx + (y - cy) * dy for x, y in points]
+    start, end = min(projections), max(projections)
+    if end - start >= 200:
+        yield [round(cx + start * dx), round(cy + start * dy),
+               round(cx + end * dx), round(cy + end * dy)]
+
+
+def lidar_course(points: list[tuple[int, int]], forward_deg: float) -> dict[str, Any]:
+    """Forward +x and left +y in millimetres, with the LiDAR as the origin."""
+    walls, group, front = [], [], []
+    observed = 0
+    prior_angle = None
+    for angle, distance in points:
+        theta = math.radians(angle / 100 - forward_deg)
+        x, y = distance * math.cos(theta), -distance * math.sin(theta)
+        if x > 0:
+            if abs(y) <= 170:
+                front.append(x)
+            if abs(y) < x * 0.24:
+                observed += 1
+        valid = 100 <= distance <= 4000
+        if group and (not valid or abs(theta - prior_angle) > 0.09
+                      or math.dist(group[-1], (x, y)) > 65 + distance * 0.065):
+            walls.extend(fit_wall_segments(group))
+            group.clear()
+        if valid:
+            group.append((x, y))
+            prior_angle = theta
+    walls.extend(fit_wall_segments(group))
+
+    left, right = None, None
+    for x0, y0, x1, y1 in walls:
+        if (x1 - x0 < 200 or abs(y1 - y0) > 0.49 * (x1 - x0)
+                or not x0 - 150 <= 0 <= x1 + 150):
+            continue
+        heading = math.degrees(math.atan2(y1 - y0, x1 - x0))
+        intercept = y0 - x0 * (y1 - y0) / (x1 - x0)
+        wall = {"mm": round(abs(intercept)), "heading_deg": round(heading, 1),
+                "segment": [x0, y0, x1, y1]}
+        if intercept > 0 and (left is None or wall["mm"] < left["mm"]):
+            left = wall
+        if intercept < 0 and (right is None or wall["mm"] < right["mm"]):
+            right = wall
+    return {"forward_deg": forward_deg,
+            "front_mm": round(min(front)) if front and observed >= 16 else None,
+            "left": left, "right": right, "segments": walls}
+
+
 class LidarPreview:
-    def __init__(self, device: Path | None) -> None:
+    def __init__(self, device: Path | None, forward_deg: float | None = None) -> None:
         self.device = device if os.name == "posix" else None
+        self.forward_deg = forward_deg
         self.changed = threading.Condition()
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
@@ -559,13 +639,14 @@ class LidarPreview:
                     if LIDAR_MOUNT_INVERTED:
                         points = [(36000 - angle, distance) for angle, distance in points]
                     encoded = b"".join(LIDAR_PREVIEW_POINT.pack(*point) for point in points)
+                    course = lidar_course(points, self.forward_deg) if self.forward_deg is not None else None
                     current_uart_errors = uart_errors(fd)
                     uart_error_count = None
                     if initial_uart_errors is not None and current_uart_errors is not None:
                         uart_error_count = max(0, current_uart_errors - initial_uart_errors)
                     with self.changed:
                         self.sequence += 1
-                        scan = {"sequence": self.sequence, "hz": hz, "points": points,
+                        scan = {"sequence": self.sequence, "hz": hz, "points": points, "course": course,
                                 "crc_errors": parser.crc_errors, "dropped_sweeps": parser.dropped_sweeps,
                                 "uart_errors": uart_error_count}
                         self.latest = last_scan, scan, encoded
@@ -609,7 +690,7 @@ class WebSocketServer:
         self.socket_path = socket_path
         self.static_dir = static_dir
         self.config_path = config_path
-        self.lidar = LidarPreview(lidar_device)
+        self.lidar = LidarPreview(lidar_device, lidar_forward_angle(config_path))
         self.config_lock = threading.Lock()
         self.control_lock = threading.RLock()
         self.control_stacks: dict[int, list[str]] = {}
@@ -650,16 +731,20 @@ class WebSocketServer:
                     conn.sendall(http_response(403, b"origin not allowed\n"))
                     return
             accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+            course = target == "/lidar/ws" and LIDAR_COURSE_PROTOCOL in {
+                protocol.strip() for protocol in headers.get("sec-websocket-protocol", "").split(",")
+            }
+            protocol_header = f"Sec-WebSocket-Protocol: {LIDAR_COURSE_PROTOCOL}\r\n" if course else ""
             conn.sendall(
                 (
                     "HTTP/1.1 101 Switching Protocols\r\n"
                     "Upgrade: websocket\r\n"
                     "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n{protocol_header}\r\n"
                 ).encode("ascii")
             )
             if target == "/lidar/ws":
-                self._stream_lidar(conn)
+                self._stream_lidar(conn, course=course)
                 return
             client_id = uuid.uuid4().hex
             try:
@@ -672,7 +757,7 @@ class WebSocketServer:
             finally:
                 self._release_control(client_id)
 
-    def _stream_lidar(self, conn: socket.socket) -> None:
+    def _stream_lidar(self, conn: socket.socket, *, course: bool = False) -> None:
         conn.settimeout(0.65)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
@@ -707,6 +792,9 @@ class WebSocketServer:
                 if marker == last_sent:
                     continue
                 if scan["status"] == "live":
+                    if course:
+                        self._send(conn, json.dumps({"type": "course", "sequence": scan["sequence"],
+                                                     "course": scan["course"]}, separators=(",", ":")))
                     header = LIDAR_PREVIEW_HEADER.pack(
                         b"PTL1", scan["sequence"], round(scan["hz"] * 100), len(scan["points"]), scan["age_ms"],
                     )
@@ -784,6 +872,12 @@ class WebSocketServer:
                 return self._state_reply(client_id)
             if data.get("control_state"):
                 return control_reply(*self._control_state(client_id))
+            if data == {"stop": True}:
+                with self.control_lock:
+                    if self.control_owner in self.control_stacks.get(FIELD_CONTROL_PRIORITY, ()):
+                        self.control_stacks.pop(FIELD_CONTROL_PRIORITY)
+                        self._refresh_control_owner_locked()
+                        return self._state_reply(client_id)
             if "steering_calibration_claim" in data:
                 if data["steering_calibration_claim"] is not True or len(data) != 1:
                     raise ValueError("invalid_steering_calibration_claim")
@@ -845,6 +939,8 @@ class WebSocketServer:
         priority = max(self.control_stacks, default=None)
         self.control_owner = self.control_stacks[priority][-1] if priority is not None else None
         if previous_owner is not None and previous_owner != self.control_owner:
+            if previous_owner in self.control_stacks.get(FIELD_CONTROL_PRIORITY, ()):
+                self._release_control_locked(previous_owner)
             try:
                 daemon_request("stop", self.socket_path)
             except OSError:
@@ -973,6 +1069,18 @@ def request_target(request: str) -> tuple[str, str]:
 
 
 def self_check() -> None:
+    rays = []
+    for angle in range(360):
+        dx, dy = math.cos(math.radians(angle)), -math.sin(math.radians(angle))
+        x_limit = (1250 if dx > 0 else -500) / dx if abs(dx) > 1e-9 else math.inf
+        y_limit = (670 if dy > 0 else -300) / dy if abs(dy) > 1e-9 else math.inf
+        rays.append(((angle + 91) % 360 * 100, round(min(x_limit, y_limit))))
+    rays.sort(reverse=True)
+    course = lidar_course(rays, 91)
+    assert abs(course["front_mm"] - 1250) <= 3
+    assert abs(course["left"]["mm"] - 670) <= 5
+    assert abs(course["right"]["mm"] - 300) <= 5
+    assert lidar_course([(angle, 0) for angle, _ in rays], 91)["front_mm"] is None
     assert all(lidar_crc8(command[:-1]) == command[-1] for command in (LIDAR_START, LIDAR_SPEED_3600, LIDAR_STOP))
     assert commands_from_json({}) == ["state"]
     assert commands_from_json({"stop": True}) == ["stop"]
@@ -1113,6 +1221,16 @@ def self_check() -> None:
     server = WebSocketServer("127.0.0.1", 0, DEFAULT_SOCKET, DEFAULT_STATIC, DEFAULT_CONFIG)
     assert json.loads(server._dispatch(json.dumps({"control_claim": True}), "x"))["status"] == "error"
     assert json.loads(server._dispatch(json.dumps({"control_claim": 100, "motor_pwm": 1}), "x"))["status"] == "error"
+    with patch(__name__ + ".daemon_request", return_value="ok") as daemon:
+        server._claim_control("field", FIELD_CONTROL_PRIORITY)
+        assert server._control_state("field")[0]
+        assert json.loads(server._dispatch('{"stop":true}', "operator"))["status"] == "ok"
+        assert not server._control_state("field")[0]
+        assert daemon.call_args_list[0].args[0] == "stop"
+        server._claim_control("field", FIELD_CONTROL_PRIORITY)
+        server._claim_control("operator", 100)
+        server._release_control("operator")
+        assert not server._control_state("field")[0]
     with patch(__name__ + ".daemon_request", return_value="ok") as daemon:
         server._claim_control("z", 0)
         assert server._control_state("z")[0]

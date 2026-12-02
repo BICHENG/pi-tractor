@@ -79,6 +79,10 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 .lidar-toolbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px}
 .lidar-toolbar h2{margin:0}
 .lidar-stat{color:#374151;font-size:13px;font-variant-numeric:tabular-nums}
+.lidar-clearance{display:flex;gap:12px 24px;flex-wrap:wrap;margin:0 0 10px;font-size:14px}
+.lidar-clearance div{display:flex;gap:8px;align-items:baseline}
+.lidar-clearance dt{color:#41546b}
+.lidar-clearance dd{margin:0;font-weight:650;font-variant-numeric:tabular-nums}
 #lidarStatus[data-state="live"]{color:#166534;background:#f0fdf4;border-color:#bbd9c5}
 #lidarPlot{display:block;width:100%;height:clamp(300px,60vh,560px);border:1px solid #d1d5db;background:#f8fafc}
 .lidar-note{margin:8px 0 0;color:#4b5563;font-size:13px}
@@ -260,13 +264,18 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
     </div>
     <label class="form"><span class="name">显示半径</span>
       <select id="lidarRange">
-        <option value="500">0.5 m</option><option value="1000" selected>1 m</option>
-        <option value="2000">2 m</option><option value="4000">4 m</option><option value="8000">8 m</option>
+        <option value="500">0.5 m</option><option value="1000">1 m</option>
+        <option value="2000" selected>2 m</option><option value="4000">4 m</option><option value="8000">8 m</option>
       </select>
     </label>
   </div>
-  <canvas id="lidarPlot" role="img" aria-label="激光雷达实时点云，环线单位为米"></canvas>
-  <p class="lidar-note">已校正倒装角度，图上方为雷达 0°。</p>
+  <dl class="lidar-clearance">
+    <div><dt>前方净空</dt><dd id="lidarFront">—</dd></div>
+    <div><dt>左墙</dt><dd id="lidarLeft">—</dd></div>
+    <div><dt>右墙</dt><dd id="lidarRight">—</dd></div>
+  </dl>
+  <canvas id="lidarPlot" role="img" aria-label="实时点云、墙线和前方净空，环线单位为米"></canvas>
+  <p id="lidarAlignment" class="lidar-note">车头方向待标定。图上方为雷达 0°。</p>
 </section>
 
 <section id="debugSteeringPanel" class="debug-panel">
@@ -325,7 +334,7 @@ let ws, cvWs, state = {}, cvState = null, cvBevView = "bev", reconnectTimer = 0,
 let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
-let lidarScan = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
+let lidarScan = null, lidarCourse = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
 const deadbandRateThreshold = 50;
@@ -795,15 +804,37 @@ function drawLidar(){
     ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
     ctx.fillText(`${range * ring / 4000} m`, x + r, y + 15);
   }
-  ctx.fillText("0°", x, y - radius - 6);
+  const course = lidarScan?.course;
+  ctx.fillText(course ? "车头" : "雷达 0°", x, y - radius - 6);
   if(lidarScan){
     ctx.fillStyle = "#145c97";
     const points = lidarScan.points;
     for(let offset = 0; offset < points.byteLength; offset += 4){
       const angle = points.getUint16(offset, true), distance = points.getUint16(offset + 2, true);
       if(distance <= 0 || distance > range) continue;
-      const radians = angle * Math.PI / 18000, r = distance * radius / range;
+      const radians = (angle / 100 - (course?.forward_deg ?? 0)) * Math.PI / 180, r = distance * radius / range;
       ctx.fillRect(x + Math.sin(radians) * r - 1.35, y - Math.cos(radians) * r - 1.35, 2.7, 2.7);
+    }
+    if(course){
+      const mm = radius / range;
+      ctx.save();
+      ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.clip();
+      ctx.strokeStyle = "#007a69";
+      ctx.lineWidth = 2;
+      for(const wall of [course.left, course.right]){
+        if(!wall) continue;
+        const [x0,y0,x1,y1] = wall.segment;
+        ctx.beginPath(); ctx.moveTo(x - y0*mm, y - x0*mm);
+        ctx.lineTo(x - y1*mm, y - x1*mm); ctx.stroke();
+      }
+      if(course.front_mm !== null){
+        ctx.strokeStyle = "#af5704";
+        ctx.setLineDash([5,4]);
+        const front = y - course.front_mm*mm;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, front);
+        ctx.moveTo(x - 170*mm, front); ctx.lineTo(x + 170*mm, front); ctx.stroke();
+      }
+      ctx.restore();
     }
   }
   ctx.fillStyle = "#1f2937";
@@ -845,18 +876,30 @@ function renderLidar(data){
   }else{
     text("lidarStats", "");
   }
+  const geometry = lidarScan?.course;
+  const distance = value => value == null ? "—" : (value / 1000).toFixed(2) + " m";
+  text("lidarFront", distance(geometry?.front_mm));
+  text("lidarLeft", distance(geometry?.left?.mm));
+  text("lidarRight", distance(geometry?.right?.mm));
+  text("lidarAlignment", geometry ? "图上方为车头。距离从雷达中心起算。" : "等待车头标定数据。图上方为雷达 0°。");
   if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) scheduleLidarDraw();
 }
 function connectLidar(){
   if(!lidarVisible() || lidarSocket) return;
   const scheme = location.protocol === "https:" ? "wss" : "ws";
-  const socket = new WebSocket(`${scheme}://${location.host}/lidar/ws`);
+  const socket = new WebSocket(`${scheme}://${location.host}/lidar/ws`, "pi-tractor-course-v1");
   socket.binaryType = "arraybuffer";
+  lidarCourse = null;
   lidarSocket = socket;
   socket.onmessage = event => {
     if(lidarSocket !== socket || !lidarVisible()) return;
     try{
       const data = typeof event.data === "string" ? JSON.parse(event.data) : decodeLidarScan(event.data);
+      if(data.type === "course"){
+        lidarCourse = data;
+        return;
+      }
+      if(data.status === "live" && lidarCourse?.sequence === data.sequence) data.course = lidarCourse.course;
       clearTimeout(lidarStaleTimer);
       renderLidar(data);
       if(data.status === "live") lidarStaleTimer = setTimeout(() => renderLidar({status:"no_scan"}), 650);

@@ -42,10 +42,10 @@ def fetch_scan() -> tuple[dict, float]:
     return scan, requested_at - scan["age_ms"] / 1000 + SCAN_DEADLINE_S
 
 
-def front_wall(segments: list[list[int]]) -> float | None:
+def front_wall(segments: list[list[int]], *, max_slope: float = .4) -> float | None:
     fits = []
     for x0, y0, x1, y1 in segments:
-        if abs(y1 - y0) >= 350 and abs(x1 - x0) < 0.4 * abs(y1 - y0) and y0 * y1 <= 0:
+        if abs(y1 - y0) >= 350 and abs(x1 - x0) < max_slope * abs(y1 - y0) and y0 * y1 <= 0:
             x = x0 - y0 * (x1 - x0) / (y1 - y0)
             if x > 0:
                 fits.append(x)

@@ -22,7 +22,7 @@ if HAS_VISION_LIBRARIES:
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
-    from lidar_nav import CourseEvidence, drive_laps, local_drive
+    from lidar_nav import CourseEvidence, drive_laps, local_drive, wall_steer
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
@@ -57,7 +57,7 @@ class LidarNavigationTest(unittest.TestCase):
         points = np.empty((0, 2))
         turns = iter(np.arange(.05, 3 * math.tau + .091, .05))
         scan = {"course": {"right": {"mm": 320, "heading_deg": 0}, "front_mm": 2000, "segments": []}}
-        runner = Mock(pose=home, scan=scan, radii=TURN_RADII)
+        runner = Mock(pose=home, scan=scan, radii=TURN_RADII, previous_steer=0)
         runner.control.command_sent_ns = 1
         runner.state.return_value = idle
 
@@ -65,7 +65,7 @@ class LidarNavigationTest(unittest.TestCase):
             runner.pose = home
             return points, idle
 
-        def step(_deadline):
+        def step(_deadline, **_scan_options):
             angle = next(turns)
             runner.pose = Pose(700 * math.sin(angle), 700 * (1 - math.cos(angle)), angle)
             runner.scan = {**scan, "scan_monotonic_ns": round(angle * 1e9)}
@@ -84,7 +84,7 @@ class LidarNavigationTest(unittest.TestCase):
             gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
                                       reply_json=lambda reply: reply)
             args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark="fixed", direction="ccw",
-                                   laps=3, seconds=10, speed_calibration=None)
+                                   laps=3, seconds=10, speed_calibration=None, speed=530)
             with patch("course_benchmark.Queue", return_value=Queue()):
                 benchmark = CourseBenchmark(root / "runs", args.map, "fixed", execute=True)
             with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
@@ -109,6 +109,19 @@ class LidarNavigationTest(unittest.TestCase):
         runner.feasible.return_value = False
         with self.assertRaises(TrialBlocked):
             local_drive(runner, points, 0, state, time.monotonic() + .15, None)
+
+    def test_slanted_wall_still_calls_for_a_turn(self):
+        scan = {"course": {"right": None, "segments": [[150, -400, 550, 400]]}}
+        self.assertEqual(wall_steer(scan, 1, TURN_RADII), -1)
+
+    def test_fixed_1000_requires_longer_braking_clearance(self):
+        runner = Mock(radii=TURN_RADII)
+        runner.feasible.side_effect = lambda points, travel, steer, margin: travel <= 90
+        state = {"measured_encoder_rate": 0, "target_encoder_rate": 0}
+        points = np.empty((0, 2))
+        self.assertEqual(local_drive(runner, points, 0, state, time.monotonic() + .15, None)[1], 530)
+        with self.assertRaisesRegex(TrialBlocked, "braking clearance"):
+            local_drive(runner, points, 0, state, time.monotonic() + .15, None, forward_rate=1000)
 
     def test_close_side_return_remains_in_plan_map(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)

@@ -13,7 +13,7 @@ HAS_NUMPY = find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
 
-    from course_benchmark import CourseBenchmark, compare, evaluate, read_events
+    from course_benchmark import CourseBenchmark, EncoderCalibration, compare, evaluate, read_events
 
 
 @unittest.skipUnless(HAS_NUMPY, "LiDAR run records require NumPy")
@@ -82,6 +82,21 @@ class CourseBenchmarkTest(unittest.TestCase):
                         {"start_pose": [100, 0, 0]}):
             with self.subTest(changes=changes):
                 self.assertIsNone(compare(baseline, dict(candidate, **changes))[delta])
+
+
+    def test_encoder_calibration_uses_independent_straight_wall_samples(self):
+        calibration = EncoderCalibration()
+        for straight in range(3):
+            for step in range(15):
+                distance = 1400 - 20 * step
+                frame = {"sequence": straight * 20 + step,
+                         "course": {"segments": [[distance, -220, distance, 220]]}}
+                calibration.observe(frame, {"target_encoder_rate": 1000, "count": 97 * step}, 0)
+            calibration.observe({}, {"target_encoder_rate": 1000}, -.65)
+        result = calibration.report()
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["counts_per_mm"], 4.85)
+        self.assertEqual([row["wall_travel_mm"] for row in result["samples"]], [280] * 3)
 
 
 if __name__ == "__main__":

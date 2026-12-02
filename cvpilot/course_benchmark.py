@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 from queue import Full, Queue
+from statistics import mean, median
 from tempfile import mkdtemp
 from threading import Thread
 import time
@@ -36,6 +37,64 @@ def elapsed_ms(start_ns, end_ns):
     return None
 
 
+class EncoderCalibration:
+    def __init__(self):
+        self.straight = []
+        self.samples = []
+
+    def observe(self, frame, chassis, steer):
+        rate = chassis.get("target_encoder_rate", 0)
+        count = chassis.get("count")
+        if steer is None or abs(steer) > .14 or abs(rate) < 300 or count is None:
+            self.finish_straight()
+            return
+        fits = []
+        for x0, y0, x1, y1 in (frame.get("course") or {}).get("segments", ()):
+            dy = y1 - y0
+            if abs(dy) < 350 or y0 * y1 > 0:
+                continue
+            slope = (x1 - x0) / dy
+            distance = x0 - y0 * slope
+            if abs(slope) < .23 and 220 <= distance <= 2400:
+                fits.append((distance, slope))
+        if not fits:
+            self.finish_straight()
+            return
+        distance, slope = min(fits)
+        sequence, direction = frame["sequence"], 1 if rate > 0 else -1
+        if self.straight:
+            last_seq, last_count, last_distance, _, last_direction = self.straight[-1]
+            if (not 0 < sequence - last_seq <= 3 or direction != last_direction
+                    or (count - last_count) * direction < 0 or abs(distance - last_distance) > 55
+                    or abs(slope - self.straight[0][3]) > .07):
+                self.finish_straight()
+        self.straight.append((sequence, count, distance, slope, direction))
+
+    def finish_straight(self):
+        rows, self.straight = self.straight, []
+        if len(rows) < 12 or abs(rows[0][2] - rows[-1][2]) < 220:
+            return
+        counts, ranges = zip(*((row[1], row[2]) for row in rows))
+        x0, y0 = mean(counts), mean(ranges)
+        variance = sum((x - x0)**2 for x in counts)
+        if not variance:
+            return
+        slope = sum((x - x0) * (y - y0) for x, y in zip(counts, ranges)) / variance
+        error = median(abs(y - y0 - slope * (x - x0)) for x, y in zip(counts, ranges))
+        if -1/3 <= slope <= -1/7 and error <= 12:
+            self.samples.append({"counts_per_mm": round(-1/slope, 4),
+                                 "wall_travel_mm": round(abs(ranges[0] - ranges[-1])),
+                                 "median_residual_mm": round(error, 2)})
+
+    def report(self):
+        self.finish_straight()
+        values = [row["counts_per_mm"] for row in self.samples]
+        estimate = median(values) if values else None
+        spread = (max(values) - min(values)) / estimate if values else None
+        return {"counts_per_mm": estimate, "verified": len(values) >= 3 and spread <= .05,
+                "samples": self.samples}
+
+
 def evaluate(events):
     measure = {name: [] for name in ("scan_period_ms", "scan_age_at_read_ms", "registration_ms",
                                     "registration_residual_mm", "lateral_error_mm", "heading_error_deg",
@@ -47,10 +106,12 @@ def evaluate(events):
     scans = {}
     rejected = 0
     lap_times = []
+    encoder = EncoderCalibration()
     for row in events:
         event = row["event"]
         if event == "scan":
             frame = row["frame"]
+            encoder.observe(frame, row.get("chassis", {}), row.get("previous_steer"))
             sequence, published = frame["sequence"], frame.get("scan_monotonic_ns")
             if last_scan is not None and sequence == last_scan[0] + 1:
                 measure["scan_period_ms"].append(elapsed_ms(last_scan[1], published))
@@ -96,6 +157,7 @@ def evaluate(events):
             finish_confirmation = row["monotonic_ns"]
     return {"sampled_scans": len(scans), "rejected_registrations": rejected,
             "lap_times_ms": lap_times,
+            "encoder_calibration": encoder.report(),
             "first_command_to_finish_confirmation_ms": elapsed_ms(first_command, finish_confirmation),
             "metrics": {name: quantiles(values) for name, values in measure.items()}}
 

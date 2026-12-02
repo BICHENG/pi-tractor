@@ -105,6 +105,7 @@ def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points,
 
 class FieldRun:
     registration_full_support = True
+    registration_valid = True
     on_event = None
     motion_recorded = False
 
@@ -150,7 +151,8 @@ class FieldRun:
         return state
 
     def next_scan(self, deadline: float, *, require_clear: bool = True,
-                  parked_reference: tuple[Pose, int] | None = None) -> tuple[np.ndarray, dict, float] | None:
+                  parked_reference: tuple[Pose, int] | None = None,
+                  allow_unlocalized: bool = False) -> tuple[np.ndarray, dict, float] | None:
         registration_failed = False
         while time.monotonic() < deadline:
             scan, valid_until = fetch_scan()
@@ -169,14 +171,11 @@ class FieldRun:
             delta = (state["count"] - self.count) / COUNTS_PER_MM
             radii = REVERSE_RADII if delta < 0 or rate < 0 else self.radii
             anchored = parked_reference is not None and state["count"] == parked_reference[1] and stationary(state)
-            if self.passage is None:
-                guess = parked_reference[0] if anchored else self.pose
-                points = scan_points(scan)
-            else:
-                guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
-                points = scan_points(scan, rate, self.previous_steer, radii)
+            guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
+            points = scan_points(scan, rate, self.previous_steer, radii)
             registration_started_ns = time.monotonic_ns()
-            match = self.registration.locate(points, guess)
+            match = (self.registration.locate(points, guess, constrain_motion=True)
+                     if self.passage is None else self.registration.locate(points, guess))
             if self.on_event is not None:
                 registration_finished_ns = time.monotonic_ns()
                 pose = None if match is None else [match[0].x, match[0].y, match[0].yaw]
@@ -184,14 +183,17 @@ class FieldRun:
                               registration_started_ns=registration_started_ns, registration_finished_ns=registration_finished_ns,
                               registration_residual_mm=None if match is None else match[1],
                               pose=pose, guess=[guess.x, guess.y, guess.yaw], previous_steer=self.previous_steer)
+            self.registration_valid = match is not None
             if match is None:
-                registration_failed = True
-                continue
+                if not allow_unlocalized:
+                    registration_failed = True
+                    continue
+                match = guess, math.inf
             if require_clear and (not self.grid.clear(match[0])
                                   or (self.passage is not None and not self.passage.allows(match[0]))):
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
-            self.registration_full_support = self.registration.full_support
+            self.registration_full_support = self.registration_valid and self.registration.full_support
             self.count = state["count"]
             self.scan = scan
             if self.on_pose is not None and not anchored:
@@ -368,7 +370,8 @@ class FieldRun:
         return elapsed, reason
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
-               on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> str | None:
+               on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None,
+               allow_unlocalized: bool = False) -> str | None:
         """Follow the planned arcs until the target or a finish confirmed by on_progress."""
         samples = [self.pose]
         stations = [0.0]
@@ -394,7 +397,9 @@ class FieldRun:
         try:
             while time.monotonic() < deadline:
                 # A rejected revolution can be replaced by the next one. The chassis still enforces the last drive deadline.
-                result = self.next_scan(min(deadline, time.monotonic() + .24))
+                scan_deadline = min(deadline, time.monotonic() + .24)
+                result = (self.next_scan(scan_deadline, require_clear=False, allow_unlocalized=True)
+                          if allow_unlocalized else self.next_scan(scan_deadline))
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result
@@ -406,7 +411,7 @@ class FieldRun:
                         append_steps(steps)
                         if terminal:
                             continuation = None
-                if self.passage.reached(self.pose):
+                if self.passage is not None and self.passage.reached(self.pose):
                     return "Waiting for the next verified route at the waypoint" if continuation is not None else None
                 x, y = self.pose.x, self.pose.y
                 index = min(range(index, min(index + 11, len(samples))),

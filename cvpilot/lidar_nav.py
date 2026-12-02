@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from hashlib import sha256
 import json
 import math
@@ -15,15 +16,29 @@ import cv2
 import numpy as np
 
 from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, read_events
-from course_map import AXLE_TO_LIDAR, BODY_MM, CELL_MM, Map, Pose, Registration, assemble, move, scan_points, yaw_delta
-from course_speed import DEFAULT_CALIBRATION, SpeedCalibration, curvature, stopping_distance
-from course_trial import TrialBlocked, WallTrial, fetch_scan, stationary
-from mapped_course import FORWARD_RATE, LIVE_CLEARANCE_MM, FieldRun, record
+from course_map import AXLE_TO_LIDAR, BODY_MM, CELL_MM, Map, Pose, Registration, arc_offsets, assemble, move, scan_points, yaw_delta
+from course_speed import COUNTS_PER_MM, DEFAULT_CALIBRATION, FORWARD_COAST_MM, SpeedCalibration, curvature, stopping_distance
+from course_trial import OUTER_OFFSET_MM, TrialBlocked, fetch_scan, front_wall, outer_lane, stationary
+from mapped_course import FORWARD_RATE, LIVE_CLEARANCE_MM, FieldRun, live_arc_clear, record
 
 
 DEFAULT_MAP = BENCHMARK_DIRECTORY.parent / "map.npz"
 START_RADIUS_MM = 150
 PREVIEW_MM = 180
+
+
+def wall_steer(scan: dict, direction: int, radii: tuple[float, float]) -> float:
+    course = scan["course"]
+    outer = "right" if direction > 0 else "left"
+    lane = outer_lane(course, outer)
+    ahead = front_wall(course["segments"], max_slope=1.15)
+    if ahead is None:
+        return lane
+    radius = radii[0 if direction > 0 else 1]
+    entry = radius + OUTER_OFFSET_MM - AXLE_TO_LIDAR
+    turning = max(0., min(1., (entry + 110 - ahead) / 110))
+    return (1 - turning) * lane - direction * turning
+
 
 class CourseEvidence:
     def __init__(self, evidence=None, origin=(-4000, -1600)):
@@ -87,14 +102,18 @@ class Slam:
         self.registration = Registration(self.grid)
 
     def fuse(self, pose: Pose, points: np.ndarray) -> bool:
-        if (math.hypot(pose.x - self.last_fused.x, pose.y - self.last_fused.y) < 120
-                and abs(yaw_delta(pose.yaw, self.last_fused.yaw)) < math.radians(15)):
+        if not changed_view(self.last_fused, pose):
             return False
         self.evidence.observe(pose, [points])
         self.grid = self.evidence.grid()
         self.registration = Registration(self.grid)
         self.last_fused = pose
         return True
+
+
+def changed_view(previous: Pose, pose: Pose) -> bool:
+    return (math.hypot(pose.x - previous.x, pose.y - previous.y) >= 120
+            or abs(yaw_delta(pose.yaw, previous.yaw)) >= math.radians(15))
 
 
 class Laps:
@@ -198,26 +217,69 @@ def load_slam(path: Path | None, scans: list[dict]) -> tuple[Slam, Pose]:
     return Slam(evidence, seed), seed
 
 
+class LiveForwardSpace:
+    origin = np.array((-400, -600))
+    shape = (61, 71)
+    rear, nose, half_width = BODY_MM
+    margin = LIVE_CLEARANCE_MM
+    corners = ((rear-margin, -half_width-margin), (nose+margin, -half_width-margin),
+               (nose+margin, half_width+margin), (rear-margin, half_width+margin))
+
+    def __init__(self, points: np.ndarray, recent=()):
+        self.points = points
+        free, occupied = assemble([(0, 0, 0, points)], self.origin, self.shape)
+        if recent:
+            views = [(*pose.project(AXLE_TO_LIDAR, 0), pose.yaw, cloud) for pose, cloud in recent]
+            old_free, old_occupied = assemble([(x - AXLE_TO_LIDAR, y, yaw, cloud) for x, y, yaw, cloud in views],
+                                             self.origin, self.shape)
+            occupied |= old_occupied & (free == 0)
+            free |= old_free
+            for pose, _ in recent:
+                self.paint(free, pose)
+        self.paint(free, Pose(0, 0, 0))
+        self.blocked = (free == 0) | (occupied != 0)
+
+    def paint(self, cells, offset):
+        corners = np.array([offset.project(x, y) for x, y in self.corners]) - (AXLE_TO_LIDAR, 0)
+        vertices = np.rint((corners - self.origin) / CELL_MM).astype(np.int32)
+        cv2.fillConvexPoly(cells, vertices, 1)
+
+    def clear(self, length, steer, radii):
+        if length > 400:
+            return False
+        swept = np.zeros(self.shape, np.uint8)
+        for offset in arc_offsets(length, steer, radii):
+            self.paint(swept, offset)
+        return (not (self.blocked & (swept != 0)).any()
+                and live_arc_clear(self.points, length, steer, radii, margin=self.margin))
+
+
 def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_until: float,
-                calibration: SpeedCalibration | None, *, slow: bool = False) -> tuple[float, int, float]:
+                calibration: SpeedCalibration | None, *, slow: bool = False,
+                forward_rate: int = FORWARD_RATE, recent=()) -> tuple[float, int, float]:
     measured, target = state["measured_encoder_rate"], state["target_encoder_rate"]
-    braking = stopping_distance(max(FORWARD_RATE, abs(measured)))
+    coast = FORWARD_COAST_MM if forward_rate <= FORWARD_RATE else 55
+    braking = stopping_distance(max(forward_rate, abs(measured), abs(target)), coast=coast)
     curvature_limit = math.inf
     if calibration is not None:
         braking, curvature_limit = calibration.current_limits(measured, target)
         if abs(measured) > 1000 and not runner.feasible(points, braking, runner.previous_steer,
                                                        margin=LIVE_CLEARANCE_MM):
             raise TrialBlocked("The current speed has no verified braking arc")
-    choices = sorted(dict.fromkeys((desired, 0, -.32, .32, -.65, .65, -.92, .92)),
+    choices = sorted(dict.fromkeys((desired, 0, -.32, .32, -.65, .65, -1, 1)),
                      key=lambda steer: abs(steer - desired))
-    for steer in choices:
+    arcs = ((steer, travel) for travel in dict.fromkeys((max(braking, PREVIEW_MM), braking)) for steer in choices)
+    live_space = None
+    for steer, travel in arcs:
         bend = curvature(steer, runner.radii)
         if bend > curvature_limit:
             continue
-        travel = max(braking, PREVIEW_MM)
         if not runner.feasible(points, travel, steer, margin=LIVE_CLEARANCE_MM):
-            continue
-        rate = FORWARD_RATE
+            if live_space is None:
+                live_space = LiveForwardSpace(points, recent)
+            if not live_space.clear(travel, steer, runner.radii):
+                continue
+        rate = forward_rate
         if calibration is not None:
             candidates = calibration.eligible([0, travel], [bend, bend], 0, error=runner.registration_error_mm,
                                               tracking=0, heading=abs(steer-desired),
@@ -255,27 +317,9 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     start_evidence.observe(home, [scan_points(scan) for scan in scans])
     start_registration = Registration(start_evidence.grid())
     benchmark.metadata.update(start_pose=[home.x, home.y, home.yaw], target_laps=args.laps, direction=args.direction,
+                              target_rate_cnt_s=args.speed,
                               chassis_sha256=sha256(DEFAULT_CONFIG.read_bytes()).hexdigest())
-    pilot = WallTrial(args.direction, True)
-    if runner.scan["course"][pilot.outer] is None:
-        try:
-            pilot.steer(runner.scan)
-        except TrialBlocked:
-            if pilot.enclosing_frames != 1:
-                raise
-        result = runner.next_scan(time.monotonic() + .35, require_clear=False,
-                                  parked_reference=(home, initial["count"]))
-        if result is None:
-            raise TrialBlocked("No second scan to confirm the departure turn")
-        points, confirmation, _ = result
-        if not stationary(confirmation) or confirmation["count"] != initial["count"]:
-            raise TrialBlocked("The chassis moved while confirming the departure")
-        steer, _ = pilot.steer(runner.scan)
-        arc = runner.radii[0 if steer < 0 else 1] * math.pi / (2 * abs(steer)) if steer else math.inf
-        if not math.isfinite(arc) or not runner.feasible(points, arc + stopping_distance(FORWARD_RATE), steer,
-                                                       margin=LIVE_CLEARANCE_MM):
-            raise TrialBlocked("No verified forward turn from the parked position")
-    desired, _ = pilot.steer(runner.scan)
+    desired = wall_steer(runner.scan, laps.direction, runner.radii)
     calibration = None
     if args.benchmark == "rolling" and (args.speed_calibration or DEFAULT_CALIBRATION.is_file()):
         source = args.speed_calibration or DEFAULT_CALIBRATION
@@ -284,7 +328,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         stored.write_bytes(data)
         benchmark.metadata["speed_calibration_sha256"] = sha256(data).hexdigest()
         calibration = SpeedCalibration.load(stored, DEFAULT_CONFIG, runner.max_rate)
-    local_drive(runner, points, desired, state, time.monotonic() + .13, calibration)
+    local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed)
     if not args.execute:
         benchmark.finish("verified_departure", parked=True, laps=0)
         return 0
@@ -295,19 +339,27 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     previous_ns = runner.scan.get("scan_monotonic_ns") or time.monotonic_ns()
     last_crossing = None
     parked = False
+    views = []
+    last_view = home
+    recent_scans = deque(maxlen=5)
+    relative_pose = Pose(0, 0, 0)
+    last_count = initial["count"]
     try:
         current = runner.state()
         if not stationary(current) or current["count"] != initial["count"]:
             raise TrialBlocked("The chassis moved after the departure check")
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
-            result = runner.next_scan(min(deadline, time.monotonic() + .24))
+            result = runner.next_scan(min(deadline, time.monotonic() + .24), require_clear=False, allow_unlocalized=True)
             if result is None:
                 raise TrialBlocked("Fresh LiDAR sweeps timed out")
             points, state, valid = result
             pose = runner.pose
+            relative_pose = move(relative_pose, (state["count"] - last_count) / COUNTS_PER_MM,
+                                 runner.previous_steer, runner.radii)
+            last_count = state["count"]
             stamp = runner.scan.get("scan_monotonic_ns") or time.monotonic_ns()
-            if last_crossing is not None and state["target_encoder_rate"] == 0:
+            if last_crossing is not None and stationary(state):
                 raise TrialBlocked("The chassis stopped before the last lap")
             crossing = laps.observe(pose)
             if crossing is not None and last_crossing is not None and previous_ns < stamp:
@@ -323,24 +375,30 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                         status, reason = "lap_completed", None
                         break
             previous_ns = stamp
-            if slam.fuse(pose, points):
-                runner.grid, runner.registration = slam.grid, slam.registration
-                preview.update_grid()
-            desired, end_of_corner = pilot.steer(runner.scan)
-            if end_of_corner == "corner_completed":
-                pilot = WallTrial(args.direction, True)
-                desired, _ = pilot.steer(runner.scan)
-            slow = pilot.phase == "turn"
+            desired = wall_steer(runner.scan, laps.direction, runner.radii)
+            slow = abs(desired) > .65
             if calibration is not None:
                 calibration.check_chassis()
                 stop_approach = math.hypot(pose.x - home.x, pose.y - home.y) < calibration.bands[-1].preview + 150
                 slow |= len(laps.times) == laps.target - 1 and laps.turned > 5 and stop_approach
             started = time.monotonic_ns()
-            steer, rate, travel = local_drive(runner, points, desired, state, valid, calibration, slow=slow)
+            x, y, angle = relative_pose.x, relative_pose.y, relative_pose.yaw
+            c, s = math.cos(angle), math.sin(angle)
+            recent = [(Pose(c*(p.x-x)+s*(p.y-y), -s*(p.x-x)+c*(p.y-y), yaw_delta(p.yaw, angle)), cloud)
+                      for ts, p, cloud in recent_scans if 0 < stamp - ts <= 1_200_000_000]
+            if not recent_scans or stamp - recent_scans[-1][0] >= 185_000_000:
+                recent_scans.append((stamp, relative_pose, points))
+            steer, rate, travel = local_drive(runner, points, desired, state, valid, calibration, slow=slow,
+                                             forward_rate=args.speed, recent=recent)
             benchmark.emit("planning_result", source="rolling", submitted_ns=started, steer=steer, travel_mm=travel)
+            if time.monotonic() >= min(valid, deadline):
+                continue
             runner.drive(steer, rate, min(valid, deadline))
             if last_crossing is None:
                 last_crossing = runner.control.command_sent_ns or time.monotonic_ns()
+            if runner.registration_valid and changed_view(last_view, pose):
+                views.append((pose, points))
+                last_view = pose
             preview.publish(pose, state, "running", steer=steer, travel=travel, radii=runner.radii)
     except (TrialBlocked, OSError, ValueError) as error:
         status, reason = "blocked", str(error)
@@ -357,6 +415,11 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             runner.release()
     if status == "lap_completed" and (not parked or not laps.at_home(runner.pose)):
         status, reason = "blocked", "The chassis did not stop in the start area"
+    for pose, points in views:
+        slam.evidence.observe(pose, [points])
+    if views:
+        slam.grid = slam.evidence.grid()
+        preview.update_grid()
     slam.evidence.save(benchmark.map, laps, runner.pose, status)
     if parked:
         slam.evidence.save(args.map, laps, runner.pose, status)
@@ -402,6 +465,8 @@ def main() -> int:
     parser.add_argument("--direction", choices=("ccw", "cw"), default="ccw")
     parser.add_argument("--laps", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=300)
+    parser.add_argument("--speed", type=int, default=FORWARD_RATE, metavar="CNT/S",
+                        help="Encoder target for a fixed-speed run (up to 1000)")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--benchmark", choices=MODES, default="fixed")
     parser.add_argument("--benchmark-directory", type=Path, default=BENCHMARK_DIRECTORY)
@@ -413,6 +478,8 @@ def main() -> int:
         return replay(args.replay, args.output)
     if args.laps < 1 or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("A run needs a positive lap count and time limit")
+    if not 0 < args.speed <= 1000:
+        parser.error("A fixed encoder target must be between 1 and 1000 cnt/s")
     import fcntl
 
     with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:

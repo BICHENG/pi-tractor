@@ -128,7 +128,9 @@ python tools/qualify_runs.py <基线CSV> <候选CSV>
 PYTHONPATH=/root python3 ~/cvpilot/lidar_nav.py --execute
 ```
 
-同一条链路实时使用车头前方 180° 的扫圈定位、更新地图并选择有制动净空的前进弧。省略 --execute 只验证定位和起步。有真车标定时可用 --benchmark rolling 评测调速。
+加上 `--speed 1000` 可按固定目标 1000 cnt/s 跑圈。省略 `--execute` 可做驻车预检。有真车标定时，用 `--benchmark rolling` 评测调速。
+
+控制器从车头前方 180° 的扫圈中选择能刹停的前进弧。行驶中记录扫描和轨迹，停车后更新地图。运行报告也记录从直道扫描估算的编码器比例。
 
 ```bash
 python3 cvpilot/lidar_nav.py --replay <运行目录>/trace.jsonl --output replay-map.npz

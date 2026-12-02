@@ -306,7 +306,7 @@ class Registration:
         singular = np.linalg.svd(jacobian, compute_uv=False)
         return bool(singular[-1] >= .10 * singular[0])
 
-    def locate(self, points: np.ndarray, guess: Pose) -> tuple[Pose, float] | None:
+    def locate(self, points: np.ndarray, guess: Pose, *, constrain_motion: bool = False) -> tuple[Pose, float] | None:
         self.full_support = False
         ranges = np.linalg.norm(points, axis=1)
         source = points[(ranges > 250) & (ranges < 2600)][::2]
@@ -349,5 +349,17 @@ class Registration:
         elif (shift > 32 or turn > math.radians(4) or inliers < .45
               or not self._has_wall_support(indices[:, 0], residuals, lidar)):
             return None
+        if constrain_motion:
+            normals, on_wall = self.wall_normals
+            ids = np.unique(indices[residuals <= 35**2, 0])
+            support = normals[ids[on_wall[ids]]]
+            strengths, axes = np.linalg.eigh(support.T @ support)
+            if strengths[-1] == 0:
+                return None
+            # A wall constrains displacement across it. Preserve the motion prior along weak axes.
+            weight = np.clip((strengths / strengths[-1] - .18) / .14, 0, 1)
+            lidar = prior + axes @ ((axes.T @ (lidar - prior)) * weight)
+            self.full_support &= bool(weight[0] >= .75)
+            x, y = lidar
         # The lattice expands many poses from this result. Keep its scalar math on the Python float path.
         return Pose(float(x) - AXLE_TO_LIDAR*math.cos(yaw), float(y) - AXLE_TO_LIDAR*math.sin(yaw), yaw), error

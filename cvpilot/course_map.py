@@ -46,6 +46,7 @@ class LapLine:
                 stations, x, y, yaw, bends = (np.asarray(data[name], dtype=float) for name in
                                               ("s_m", "x_m", "y_m", "yaw_rad", "curvature_m_inv"))
                 length = float(data["lap_length_m"].item())
+                parking = np.asarray(data["parking_pose_mm"], dtype=float) if "parking_pose_mm" in data else None
         except KeyError as error:
             raise ValueError("The fitted lap line is missing samples") from error
         if (stations.ndim != 1 or stations.size < 3 or
@@ -60,6 +61,9 @@ class LapLine:
                 or not math.isclose(abs(winding), math.tau)):
             raise ValueError("The lap line must be a densely sampled closed loop")
         self.start = Pose(*self.xy[0], yaw[0])
+        if parking is not None and (parking.shape != (3,) or not np.isfinite(parking).all()):
+            raise ValueError("Invalid parking pose for the lap line")
+        self.parking = self.start if parking is None else Pose(*parking)
         self.direction = 1 if winding > 0 else -1
         self.stations, self.yaw, self.length = stations * 1000, yaw, length * 1000
         self.bends = bends / 1000
@@ -114,6 +118,23 @@ class Goal(Protocol):
     def allows(self, pose: Pose) -> bool: ...
     def reached(self, pose: Pose) -> bool: ...
     def distance(self, pose: Pose) -> float: ...
+
+
+@dataclass(frozen=True)
+class ParkingSpot:
+    pose: Pose
+    radius_mm: float = 45
+
+    def allows(self, pose: Pose) -> bool:
+        return True
+
+    def reached(self, pose: Pose) -> bool:
+        return (math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) <= self.radius_mm
+                and abs(yaw_delta(pose.yaw, self.pose.yaw)) <= math.radians(14))
+
+    def distance(self, pose: Pose) -> float:
+        return (max(0, math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) - self.radius_mm)
+                + 110 * abs(yaw_delta(pose.yaw, self.pose.yaw)))
 
 
 @dataclass(frozen=True)

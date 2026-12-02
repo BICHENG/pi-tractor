@@ -371,9 +371,9 @@ class FieldRun:
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
                on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None,
-               allow_unlocalized: bool = False) -> str | None:
+               allow_unlocalized: bool = False, origin: Pose | None = None, initial_scan=None) -> str | None:
         """Follow the planned arcs until the target or a finish confirmed by on_progress."""
-        samples = [self.pose]
+        samples = [self.pose if origin is None else origin]
         stations = [0.0]
         commands = [path[0].steer]
         curvatures = [curvature(path[0].steer, self.radii)]
@@ -398,8 +398,10 @@ class FieldRun:
             while time.monotonic() < deadline:
                 # A rejected revolution can be replaced by the next one. The chassis still enforces the last drive deadline.
                 scan_deadline = min(deadline, time.monotonic() + .24)
-                result = (self.next_scan(scan_deadline, require_clear=False, allow_unlocalized=True)
-                          if allow_unlocalized else self.next_scan(scan_deadline))
+                result, initial_scan = initial_scan, None
+                if result is None:
+                    result = (self.next_scan(scan_deadline, require_clear=False, allow_unlocalized=True)
+                              if allow_unlocalized else self.next_scan(scan_deadline))
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result

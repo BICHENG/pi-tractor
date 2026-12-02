@@ -155,8 +155,8 @@ class FieldRun:
                   allow_unlocalized: bool = False) -> tuple[np.ndarray, dict, float] | None:
         registration_failed = False
         while time.monotonic() < deadline:
-            scan, valid_until = fetch_scan()
-            if not scan or scan["sequence"] == self.seq:
+            scan, valid_until = fetch_scan(self.seq)
+            if not scan:
                 time.sleep(.012)
                 continue
             if self.passage is None and scan["course"].get("fov_deg") != 180:

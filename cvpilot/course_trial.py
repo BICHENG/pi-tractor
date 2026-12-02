@@ -27,19 +27,24 @@ class TrialBlocked(RuntimeError):
     pass
 
 
-def fetch_scan() -> tuple[dict, float]:
+def fetch_scan(after: int = -1) -> tuple[dict, float]:
     requested_at = time.monotonic()
     conn = HTTPConnection("127.0.0.1", 8766, timeout=0.15)
     try:
-        conn.request("GET", "/lidar/scan")
+        headers = {"X-Pi-Tractor-Lidar-After": str(after)} if after >= 0 else {}
+        conn.request("GET", "/lidar/scan", headers=headers)
         with conn.getresponse() as response:
             scan = json.load(response)
     finally:
         conn.close()
     if (scan.get("status") != "live" or not scan.get("course") or not scan.get("points")
-            or scan["hz"] < 8 or scan["age_ms"] > 135):
+            or scan["hz"] < 8 or scan["sequence"] == after):
         return {}, 0
-    return scan, requested_at - scan["age_ms"] / 1000 + SCAN_DEADLINE_S
+    stamp = scan.get("scan_monotonic_ns")
+    decoded_at = stamp / 1_000_000_000 if stamp is not None else requested_at - scan["age_ms"] / 1000
+    if not 0 <= time.monotonic() - decoded_at <= 0.135:
+        return {}, 0
+    return scan, decoded_at + SCAN_DEADLINE_S
 
 
 def front_wall(segments: list[list[int]], *, max_slope: float = .4) -> float | None:
@@ -399,8 +404,8 @@ def field_trial(args: argparse.Namespace) -> int:
     settled = 0
     last_block = "four fresh and clear scans did not arrive"
     while settled < 4 and time.monotonic() < ready_by:
-        scan, valid_until = fetch_scan()
-        if scan and scan["sequence"] != previous_seq:
+        scan, _ = fetch_scan(previous_seq)
+        if scan:
             previous_seq = scan["sequence"]
             if not stationary(current := state()) or current["count"] != initial["count"]:
                 raise TrialBlocked("chassis moved during preflight")
@@ -452,11 +457,11 @@ def field_trial(args: argparse.Namespace) -> int:
         if not stationary(initial_check) or initial_check["count"] != initial["count"]:
             raise TrialBlocked("chassis moved while the lease was acquired")
         while time.monotonic() - started_at < args.seconds:
-            scan, valid_until = fetch_scan()
+            scan, valid_until = fetch_scan(previous_seq)
             now = time.monotonic()
             if now - last_fresh > SCAN_DEADLINE_S:
                 raise TrialBlocked("fresh LiDAR sweeps timed out")
-            if not scan or scan["sequence"] == previous_seq:
+            if not scan:
                 time.sleep(0.022)
                 continue
             previous_seq = scan["sequence"]

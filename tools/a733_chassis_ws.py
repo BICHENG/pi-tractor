@@ -551,12 +551,19 @@ class LidarPreview:
             return {"status": "no_scan"}, b""
         return {"status": self.status}, b""
 
-    def snapshot(self, *, request_scan: bool) -> dict[str, Any]:
+    def snapshot(self, *, request_scan: bool, after: int | None = None) -> dict[str, Any]:
         with self.changed:
             now = time.monotonic()
             if request_scan and self.device is not None:
                 self.last_requested = now
                 self._start_worker(now)
+                if after == self.sequence and self.thread is not None:
+                    if not self.changed.wait_for(
+                        lambda: self.sequence != after or self.thread is None or self.stop.is_set(),
+                        timeout=0.11,
+                    ):
+                        return {"status": "waiting"}
+                    now = time.monotonic()
             return self._snapshot(now)[0]
 
     def subscribe(self) -> None:
@@ -869,7 +876,10 @@ class WebSocketServer:
             conn.sendall(http_response(204, b"", method=method))
             return
         if target == "/lidar/scan":
-            data = json.dumps(self.lidar.snapshot(request_scan=method == "GET"), separators=(",", ":")).encode()
+            last = headers.get("x-pi-tractor-lidar-after", "")
+            after = int(last) if len(last) <= 20 and last.isascii() and last.isdecimal() else None
+            scan = self.lidar.snapshot(request_scan=method == "GET", after=after)
+            data = json.dumps(scan, separators=(",", ":")).encode()
             conn.sendall(http_response(200, data, "application/json; charset=utf-8", method=method))
             return
         if target == "/lidar/map":

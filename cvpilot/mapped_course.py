@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from configparser import ConfigParser
 import json
 import math
@@ -263,23 +264,28 @@ class FieldRun:
                stopped=stationary(final))
         return elapsed
 
-    def follow(self, path, *, fixed_steering: bool = False) -> None:
+    def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None, on_progress=None) -> None:
         samples = [self.pose]
+        stations = [0.0]
         commands = [path[0].steer]
         for primitive in path:
-            base = samples[-1]
+            base, start_mm = samples[-1], stations[-1]
             intervals = max(2, math.ceil(primitive.travel / 9))
             for distance in np.linspace(0, primitive.travel, intervals + 1)[1:]:
                 samples.append(move(base, float(distance), primitive.steer, self.radii))
+                stations.append(start_mm + float(distance))
                 commands.append(primitive.steer)
         index, cycles = 0, 0
-        deadline = time.monotonic() + 32
+        if deadline is None:
+            deadline = time.monotonic() + 32
         try:
             while time.monotonic() < deadline:
-                result = self.next_scan(time.monotonic() + .15)
+                result = self.next_scan(min(deadline, time.monotonic() + .15))
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result
+                if on_progress is not None:
+                    on_progress(self.pose, state)
                 if self.passage.reached(self.pose):
                     return
                 x, y = self.pose.x, self.pose.y
@@ -289,7 +295,8 @@ class FieldRun:
                 closest = samples[index]
                 if math.hypot(closest.x - x, closest.y - y) > 32:
                     raise TrialBlocked("Tracking diverged from the mapped route")
-                aim = samples[min(index + 7, len(samples) - 1)]
+                aim_index = bisect_right(stations, stations[index] + FORWARD_LOOKAHEAD_MM, lo=index + 1) - 1
+                aim = samples[aim_index]
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
                 dx, dy = aim.x - x, aim.y - y
                 along, across = a * dx + b * dy, -b * dx + a * dy
@@ -317,7 +324,7 @@ class FieldRun:
                 if not options:
                     raise TrialBlocked("Live clearance requires a new forward path")
                 steering = min(options)[1]
-                self.drive(steering, FORWARD_RATE, valid)
+                self.drive(steering, FORWARD_RATE, min(valid, deadline))
                 cycles += 1
                 if cycles == 1 or cycles % 5 == 0:
                     record("forward", x=round(x), y=round(y),

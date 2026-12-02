@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -12,11 +13,11 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive
-    from course_route import CourseRoute
+    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move
+    from course_route import CourseGate, CourseRoute
     from course_trial import TrialBlocked
-    from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan, refresh_saved_clearance
-    from mapped_course import FieldRun
+    from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
+    from mapped_course import COUNTS_PER_MM, FieldRun
 
 
 class StraightGoals:
@@ -117,6 +118,38 @@ class LidarNavigationTest(unittest.TestCase):
                         runner.follow(path)
                     runner.drive.assert_not_called()
                 runner.halt.assert_called_once()
+
+    def test_saved_window_keeps_motion_across_observed_gates(self):
+        route = SimpleNamespace(index=0, gates=(CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)),
+                                                CourseGate(Pose(840, 0, 0), finish=True)))
+        scan = np.empty((0, 2))
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+        until = time.monotonic() + 5
+        runner.passage, _, path = plan_course_window(self.grid, self.pose, route, TURN_RADII, scan, until)
+        steering, rate = 0.0, 0.0
+        crossed = []
+
+        def fresh_scan(_deadline):
+            runner.pose = move(runner.pose, rate / (10 * COUNTS_PER_MM), steering)
+            return scan, {"measured_encoder_rate": rate}, until + 1
+
+        def drive(steer, target, valid_until):
+            nonlocal steering, rate
+            self.assertLessEqual(valid_until, until)
+            steering, rate = steer, target
+
+        def observe(pose, _state):
+            if CourseRoute.advance(route, pose):
+                self.assertGreater(rate, 0)
+                crossed.append(route.index)
+
+        runner.next_scan, runner.drive, runner.halt = fresh_scan, drive, Mock()
+        with patch("mapped_course.record"):
+            runner.follow(path, deadline=until, on_progress=observe)
+
+        self.assertEqual(crossed, [1, 2, 3])
+        runner.halt.assert_called_once()
 
     def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)

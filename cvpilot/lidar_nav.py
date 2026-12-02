@@ -418,12 +418,14 @@ def clearance_cost(grid: Map) -> np.ndarray:
     return 2 * np.square(np.maximum(0, (2 * half_width_cells - obstacle_distance) / half_width_cells))
 
 
-def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, *, max_nodes: int = 26000):
+def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, *,
+                      gate_index: int | None = None, max_nodes: int = 26000):
+    index = route.index if gate_index is None else gate_index
     if not live_arc_clear(points, 0, 0, radii, margin=LIVE_CLEARANCE_MM):
         raise TrialBlocked("Live LiDAR blocks the parked footprint")
-    gate = route.gates[route.index]
+    gate = route.gates[index]
     cost = clearance_cost(grid)
-    following = None if gate.finish else GatePassage(route.gates[route.index+1], grid, radii)
+    following = None if gate.finish else GatePassage(route.gates[index+1], grid, radii)
 
     @cache
     def onward(pose: Pose) -> bool:
@@ -443,6 +445,24 @@ def plan_saved_course(grid: Map, pose: Pose, route: CourseRoute, radii, points: 
             end = path[-1].end
             return Waypoint(end.x, end.y, end.yaw, radius=26), abs(yaw_delta(end.yaw, pose.yaw)) > math.pi/4, path
     raise TrialBlocked("No swept path through the next two saved course gates")
+
+
+def plan_course_window(grid: Map, pose: Pose, route: CourseRoute, radii, points: np.ndarray, deadline: float):
+    target, corner, path = plan_saved_course(grid, pose, route, radii, points)
+    observed = map_points(points, pose)
+    for index in range(route.index + 1, len(route.gates)):
+        if time.monotonic() >= deadline:
+            break
+        end = path[-1].end
+        try:
+            next_target, turning, suffix = plan_saved_course(grid, end, route, radii, lidar_points(observed, end),
+                                                             gate_index=index)
+        except TrialBlocked as error:
+            record("course_window_limited", checked_gates=index, reason=str(error))
+            break
+        target, corner = next_target, corner or turning
+        path.extend(suffix)
+    return target, corner, path
 
 
 def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None = None):
@@ -696,6 +716,11 @@ def run(args: argparse.Namespace) -> int:
         if route is not None and route.advance(runner.pose):
             record("course_gate", index=route.index, total=len(route.gates), count=state["count"])
     lap.route = route
+
+    def record_gate(pose, chassis):
+        if route.advance(pose):
+            record("course_gate", index=route.index, total=len(route.gates), count=chassis["count"])
+
     if loaded:
         evidence.observe(runner.pose, samples)
         grid = evidence.grid()
@@ -743,7 +768,7 @@ def run(args: argparse.Namespace) -> int:
                             if route is None:
                                 departure = get_plan(grid, runner.pose, lap, runner.radii, points)
                             else:
-                                departure = plan_saved_course(grid, runner.pose, route, runner.radii, points)
+                                departure = plan_course_window(grid, runner.pose, route, runner.radii, points, end)
                         else:
                             target, corner = pending
                             exit_path = choose_path(grid, runner.pose, target, 0, runner.radii)
@@ -815,14 +840,15 @@ def run(args: argparse.Namespace) -> int:
                     if route is None:
                         pending = target, corner
                 else:
-                    runner.follow(path, fixed_steering=recovering)
+                    runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
+                                  on_progress=record_gate if route is not None else None)
             except TrialBlocked as error:
                 record("replan", reason=str(error))
             # A valid parked pose can touch the old map's clearance margin. Rebuild the grid
             # from fresh observations before testing any new motion, never while driving.
             points, state, grid = update_parked_map(runner, evidence, lap, preview, extra=3)
-            if route is not None and route.advance(runner.pose):
-                record("course_gate", index=route.index, total=len(route.gates), count=state["count"])
+            if route is not None:
+                record_gate(runner.pose, state)
             advance = previous_count - state["count"] if reversing else state["count"] - previous_count
             if advance < 12:
                 failures += 1

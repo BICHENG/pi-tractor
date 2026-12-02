@@ -29,6 +29,8 @@ LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
 REVERSE_COMMAND_S = 0.65
 REVERSE_DISTANCE_MM = 135
+# The measured planning and chassis reply maxima total 29 ms on the board.
+DRIVE_RESERVE_S = .035
 
 
 def record(event: str, **values) -> None:
@@ -108,6 +110,8 @@ class FieldRun:
     registration_valid = True
     on_event = None
     motion_recorded = False
+    drive_until = -math.inf
+    recovered_drive_by = math.inf
 
     def __init__(self, grid: Map, passage: Goal | None, radii=TURN_RADII, *,
                  on_pose=None, on_state=None, on_event=None):
@@ -176,13 +180,20 @@ class FieldRun:
             registration_started_ns = time.monotonic_ns()
             match = (self.registration.locate(points, guess, constrain_motion=True)
                      if self.passage is None else self.registration.locate(points, guess))
+            recovered = False
+            if match is None and self.passage is None:
+                retry_until = min(deadline, valid_until, self.drive_until) - DRIVE_RESERVE_S
+                if time.monotonic() < retry_until:
+                    match = self.registration.recover(points, guess, retry_until)
+                    recovered = match is not None
             if self.on_event is not None:
                 registration_finished_ns = time.monotonic_ns()
                 pose = None if match is None else [match[0].x, match[0].y, match[0].yaw]
                 self.on_event("scan", frame=scan, chassis=state, observed_ns=observed_ns,
                               registration_started_ns=registration_started_ns, registration_finished_ns=registration_finished_ns,
                               registration_residual_mm=None if match is None else match[1],
-                              pose=pose, guess=[guess.x, guess.y, guess.yaw], previous_steer=self.previous_steer)
+                              registration_recovered=recovered, pose=pose, guess=[guess.x, guess.y, guess.yaw],
+                              previous_steer=self.previous_steer)
             self.registration_valid = match is not None
             if match is None:
                 if not allow_unlocalized:
@@ -194,6 +205,7 @@ class FieldRun:
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
             self.registration_full_support = self.registration_valid and self.registration.full_support
+            self.recovered_drive_by = min(valid_until, self.drive_until) if recovered else math.inf
             self.count = state["count"]
             self.scan = scan
             if self.on_pose is not None and not anchored:
@@ -210,6 +222,8 @@ class FieldRun:
             raise TrialBlocked("Another operator holds the chassis lease")
 
     def halt(self, *, hold_steering: bool = False) -> None:
+        self.drive_until = -math.inf
+        self.recovered_drive_by = math.inf
         if not self.claimed or self.control.sock is None:
             return
         sock = self.control.sock
@@ -256,6 +270,8 @@ class FieldRun:
         finally:
             self.control.stop()
             self.claimed = False
+            self.drive_until = -math.inf
+            self.recovered_drive_by = math.inf
 
     def settle(self, *, initial: bool = False, require_clear: bool = True) -> tuple[np.ndarray, dict]:
         start = time.monotonic()
@@ -296,6 +312,8 @@ class FieldRun:
         raise TrialBlocked("The parked pose is unstable")
 
     def drive(self, steer: float, rate: float, valid_until: float) -> None:
+        if time.monotonic() >= self.recovered_drive_by:
+            raise TrialBlocked("Recovered LiDAR pose arrived too late to continue driving")
         request = steering_request(steer, **self.steering_limits)
         action = self.control.set_control(request, rate * 100 / self.max_rate, valid_until=valid_until)
         feedback = self.control.command_feedback
@@ -307,6 +325,7 @@ class FieldRun:
             self.motion_recorded |= not action.expired and feedback is not None and rate != 0
         if action.expired or self.control.command_feedback is None:
             raise TrialBlocked("Drive deadline expired or the control lease was revoked")
+        self.drive_until = valid_until if rate > 0 else -math.inf
         if self.on_state is not None:
             self.on_state(self.control.command_feedback)
         self.previous_steer = steer

@@ -18,7 +18,7 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
+    from course_map import AXLE_TO_LIDAR, CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
@@ -425,6 +425,53 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertIsNone(registration.locate(obscured(np.repeat(wall_pair[::4], 4, axis=0)), guess))
         self.assertIsNotNone(registration.locate(np.repeat(wall_pair, 2, axis=0), guess))
         self.assertTrue(registration.full_support)
+
+    def test_recovered_scan_preserves_time_to_send_before_the_old_command_expires(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.radii, runner.grid = self.pose, TURN_RADII, self.grid
+        runner.passage = None
+        runner.seq, runner.count, runner.previous_steer, runner.on_pose = 0, 0, 0, None
+        runner.drive_until = 10.08
+        state = {"measured_encoder_rate": 2000, "count": 0, "aux_button_seq": 0, "aux_sensor_done_seq": 0}
+        runner.initial, runner.state = state, Mock(return_value=state)
+        runner.registration = Mock()
+        runner.registration.locate.return_value = None
+        runner.registration.recover.return_value = self.pose, 9
+        frame = {"sequence": 1, "points": [(0, 600)], "course": {"forward_deg": 0, "fov_deg": 180}, "hz": 10}
+        with patch("mapped_course.fetch_scan", return_value=(frame, 10.18)), \
+                patch("mapped_course.time.monotonic", return_value=10.01):
+            _, _, valid = runner.next_scan(10.22)
+        self.assertEqual(valid, 10.18)
+        self.assertAlmostEqual(runner.registration.recover.call_args.args[-1], 10.045)
+
+        runner.control = Mock()
+        with patch("mapped_course.time.monotonic", return_value=10.081):
+            with self.assertRaisesRegex(TrialBlocked, "too late to continue"):
+                runner.drive(0, 2000, valid)
+        runner.control.set_control.assert_not_called()
+
+    def test_two_equally_good_wall_matches_cannot_restart_drive(self):
+        y = np.arange(-460, 500, CELL_MM)
+        x = np.arange(340, 840, CELL_MM)
+        first = np.vstack((np.column_stack((np.full_like(y, 820), y)),
+                           np.column_stack((x, np.full_like(x, 480)))))
+        second = first + 60
+        scan = np.repeat(first - (AXLE_TO_LIDAR, 0), 2, axis=0)
+        prior = Pose(30, 30, 0)
+        for walls, expected in ((first, (0, 0)), (second, (60, 60)), (np.vstack((first, second)), None)):
+            occupied = np.zeros_like(self.grid.occupied)
+            occupied[10, 18:54] = True  # A distant wall outside this scan.
+            gx, gy = ((walls - self.grid.origin) // CELL_MM).T
+            occupied[gy, gx] = True
+            registration = Registration(Map(~occupied, occupied, self.grid.origin))
+            match = registration.recover(scan, prior, math.inf)
+            if expected is None:
+                self.assertIsNone(match)
+            else:
+                self.assertIsNotNone(match)
+                pose, error = match
+                np.testing.assert_allclose((pose.x, pose.y), expected, atol=1e-6)
+                self.assertAlmostEqual(error, 0)
 
     def test_course_search_does_not_accept_a_path_after_its_deadline(self):
         now = 0

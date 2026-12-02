@@ -19,7 +19,8 @@ import numpy as np
 from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
                         assemble, move, plan, scan_points, yaw_delta)
 from course_trial import TrialBlocked, fetch_scan, stationary
-from mapped_course import REVERSE_COMMAND_S, REVERSE_DISTANCE_MM, FieldRun, choose_path, live_arc_clear, record
+from mapped_course import (REVERSE_COMMAND_S, REVERSE_DISTANCE_MM, FieldRun, check_reverse_sweep,
+                           choose_path, live_arc_clear, record, verify_reverse_exit)
 
 
 RECOVERY_MARGIN_MM = 8
@@ -334,10 +335,10 @@ def corner_arc(grid: Map, start: Pose, waypoint: Waypoint, direction: int, radii
     return None
 
 
-def get_plan(grid: Map, start: Pose, lap: Lap, radii, *, reverse: bool = False):
+def get_plan(grid: Map, start: Pose, lap: Lap, radii):
     candidates = list(lap.candidates(start, radii))
     for goal, corner in candidates:
-        if corner and not reverse:
+        if corner:
             if result := corner_arc(grid, start, goal, lap.direction, radii):
                 return result
     for corner in (True, False):
@@ -347,13 +348,28 @@ def get_plan(grid: Map, start: Pose, lap: Lap, radii, *, reverse: bool = False):
         group = WaypointGroup(goals)
         for step in (75, 54):
             path, _ = plan(grid, start, group, step_mm=step, radii=radii,
-                           reverse_mm=REVERSE_DISTANCE_MM - REVERSE_BRAKE_MM if reverse else 0,
                            max_nodes=7900, heuristic_weight=1.85)
             if path:
                 goal = min((item for item in goals if item.reached(path[-1].end)),
                            key=lambda item: item.distance(path[-1].end))
                 return goal, corner, path
-    raise TrialBlocked("No checked reverse and forward route" if reverse else "No forward path from the current mapped pose")
+    raise TrialBlocked("No forward path from the current mapped pose")
+
+
+def reverse_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray):
+    reference = Waypoint(start.x, start.y, start.yaw)
+    for distance in (55, 75, REVERSE_DISTANCE_MM - REVERSE_BRAKE_MM):
+        for steer in (0, .32, -.32, .65, -.65, 1, -1):
+            end = move(start, -distance, steer, REVERSE_RADII)
+            reverse = Primitive(end, -distance, steer)
+            try:
+                check_reverse_sweep(grid, start, reference, reverse, points, REVERSE_BRAKE_MM)
+                target, corner, track = get_plan(grid, end, lap, radii)
+                verify_reverse_exit(grid, start, target, reverse, radii, brake_mm=REVERSE_BRAKE_MM)
+            except TrialBlocked:
+                continue
+            return target, corner, [reverse, *track]
+    raise TrialBlocked("No reverse maneuver with a checked stopping distance and forward exit")
 
 
 def clearance_exit(grid: Map, recovery: Map, start: Pose, lap: Lap, radii, points: np.ndarray):
@@ -454,10 +470,14 @@ def run(args: argparse.Namespace) -> int:
     lap.update_walls(runner.pose, scan["course"] if not loaded else runner.scan["course"])
     if args.new_lap:
         wall = runner.scan["course"]["right" if direction > 0 else "left"]
-        if wall is None or abs(wall["heading_deg"]) > 20:
+        if wall is not None and abs(wall["heading_deg"]) <= 20:
+            axis = runner.pose.yaw + math.radians(wall["heading_deg"])
+        elif loaded and abs(yaw_delta(runner.pose.yaw, lap.heading)) <= math.radians(20):
+            axis = lap.heading
+        else:
             raise TrialBlocked("Start a new lap from a parked pose aligned with the outer wall")
         prior_walls = lap.walls
-        lap = Lap(runner.pose, runner.pose.yaw + math.radians(wall["heading_deg"]), direction)
+        lap = Lap(runner.pose, axis, direction)
         lap.walls = prior_walls
         preview.lap = lap
     else:
@@ -522,7 +542,7 @@ def run(args: argparse.Namespace) -> int:
                     except TrialBlocked:
                         if not args.allow_reverse or reverse_time < .22:
                             raise
-                        target, corner, path = get_plan(grid, runner.pose, lap, runner.radii, reverse=True)
+                        target, corner, path = reverse_plan(grid, runner.pose, lap, runner.radii, points)
                 pending = None
             runner.passage = target
             record("waypoint", count=state["count"], x=round(target.x), y=round(target.y),
@@ -541,9 +561,13 @@ def run(args: argparse.Namespace) -> int:
             try:
                 if reversing:
                     spent = lap.reverse_seconds
-                    lap.reverse_seconds = spent + reverse_time + .03
-                    evidence.save(args.map, lap, runner.pose, status)
-                    elapsed = runner.reverse(path[0], brake_mm=REVERSE_BRAKE_MM, max_seconds=reverse_time)
+
+                    def reserve_reverse_time():
+                        lap.reverse_seconds = spent + reverse_time + .03
+                        evidence.save(args.map, lap, runner.pose, status)
+
+                    elapsed = runner.reverse(path[0], brake_mm=REVERSE_BRAKE_MM, max_seconds=reverse_time,
+                                             before_drive=reserve_reverse_time)
                     lap.reverse_seconds = spent + elapsed
                     pending = target, corner
                 else:

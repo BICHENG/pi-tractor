@@ -67,6 +67,16 @@ def verify_reverse_exit(grid: Map, start: Pose, passage: Goal, primitive, radii,
             choose_path(grid, stopped, passage, 0, (radii[0] + 15, radii[1] + 20))
 
 
+def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points, brake_mm: int) -> None:
+    for scale in (.86, 1.0, 1.23):
+        radii = tuple(radius * scale for radius in REVERSE_RADII)
+        travel = primitive.travel - brake_mm
+        if not grid.arc_clear(start, travel, primitive.steer, target, radii):
+            raise TrialBlocked("Full reverse sweep is blocked on the map")
+        if not live_arc_clear(points, travel, primitive.steer, radii):
+            raise TrialBlocked("Live LiDAR blocks the reverse sweep")
+
+
 class FieldRun:
     def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
@@ -193,18 +203,16 @@ class FieldRun:
         return (self.grid.arc_clear(self.pose, travel, steer, self.passage, radii)
                 and live_arc_clear(points, travel, steer, radii, margin=margin))
 
-    def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S) -> float:
+    def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S,
+                before_drive=None) -> float:
         if primitive.travel >= 0 or abs(primitive.travel) > REVERSE_DISTANCE_MM:
             raise TrialBlocked("Reverse primitive exceeds its distance budget")
         points, state = self.settle()
-        verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii, brake_mm=brake_mm)
         length = abs(primitive.travel)
-        for scale in (.86, 1.0, 1.23):
-            estimate = tuple(radius * scale for radius in REVERSE_RADII)
-            if not self.grid.arc_clear(self.pose, -(length + brake_mm), primitive.steer, self.passage, estimate):
-                raise TrialBlocked("Full reverse sweep is blocked on the map")
-            if not live_arc_clear(points, -(length + brake_mm), primitive.steer, estimate):
-                raise TrialBlocked("Live LiDAR blocks the reverse sweep")
+        check_reverse_sweep(self.grid, self.pose, self.passage, primitive, points, brake_mm)
+        verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii, brake_mm=brake_mm)
+        if before_drive is not None:
+            before_drive()
         origin = state["count"]
         start = time.monotonic()
         duration = min(REVERSE_COMMAND_S, max_seconds)
@@ -222,15 +230,21 @@ class FieldRun:
                     raise TrialBlocked("The encoder did not follow reverse")
                 if actual >= length - 9:
                     break
-                lookahead = min(78, max(35, length + 10 - actual))
+                longest = REVERSE_DISTANCE_MM if brake_mm > 9 else 78
+                stopping_room = max(10, brake_mm)
+                lookahead = min(longest, max(35, length + stopping_room - actual))
                 if not self.feasible(points, -lookahead, primitive.steer):
                     record("reverse_interrupted", reason="Live clearance changed")
                     break
                 self.drive(primitive.steer, -REVERSE_RATE, min(valid, expires))
+        except TrialBlocked as error:
+            if before_drive is None:
+                raise
+            record("reverse_interrupted", reason=str(error))
         finally:
             self.halt()
         elapsed = time.monotonic() - start
-        _, final = self.settle()
+        _, final = self.settle(require_clear=before_drive is None)
         record("reverse_stopped", commanded_s=round(elapsed, 3),
                travel_mm=round((origin - final["count"]) / COUNTS_PER_MM),
                stopped=stationary(final))
@@ -241,7 +255,8 @@ class FieldRun:
         commands = [path[0].steer]
         for primitive in path:
             base = samples[-1]
-            for distance in np.linspace(0, primitive.travel, 9)[1:]:
+            intervals = max(2, math.ceil(primitive.travel / 9))
+            for distance in np.linspace(0, primitive.travel, intervals + 1)[1:]:
                 samples.append(move(base, float(distance), primitive.steer, self.radii))
                 commands.append(primitive.steer)
         index, cycles = 0, 0

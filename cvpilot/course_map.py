@@ -412,8 +412,31 @@ class Registration:
                     return match.pose, match.error
         return None
 
-    def track_visible_walls(self, points: np.ndarray, guess: Pose, deadline: float = math.inf) -> tuple[Pose, float] | None:
+    def _wall_heading_prior(self, guess: Pose, course: dict) -> Pose:
+        left, right = course.get("left"), course.get("right")
+        if left is None or right is None:
+            return guess
+        # Use the wall intercepts beside the LiDAR before an angular error grows with range.
+        ranges = np.array((left["mm"], -right["mm"]))
+        side = np.column_stack((-math.sin(guess.yaw)*ranges, math.cos(guess.yaw)*ranges))
+        indices, squared = self._neighbors(side, np.array(guess.lidar()[:2]))
+        normals, on_wall = self.wall_normals
+        if not on_wall[indices].all() or (squared > 45**2).any():
+            return guess
+        nx, ny = normals[indices].T
+        headings = np.arctan2(-nx, ny) - np.radians((left["heading_deg"], right["heading_deg"]))
+        offsets = (headings - guess.yaw + math.pi/2) % math.pi - math.pi/2
+        correction = float(offsets.mean())
+        if (abs(offsets[0] - offsets[1]) <= self._wall_turn
+                and self._wall_turn < abs(correction) <= math.radians(16)):
+            return Pose(guess.x, guess.y, guess.yaw + correction)
+        return guess
+
+    def track_visible_walls(self, points: np.ndarray, guess: Pose, deadline: float = math.inf, *,
+                            course: dict | None = None) -> tuple[Pose, float] | None:
         self.full_support = False
+        if course is not None:
+            guess = self._wall_heading_prior(guess, course)
         ranges = np.linalg.norm(points, axis=1)
         source = points[(ranges > 250) & (ranges < 2100)]
         if len(source) < 56:

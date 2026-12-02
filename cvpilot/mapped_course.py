@@ -185,14 +185,14 @@ class FieldRun:
             partial_view = course and self.scan is not None and not self.registration_full_support
             match = None
             if partial_view and time.monotonic() < retry_until:
-                match = self.registration.track_visible_walls(points, guess, retry_until)
+                match = self.registration.track_visible_walls(points, guess, retry_until, course=scan["course"])
             recovered = match is not None
             if match is None:
                 match = self.registration.locate(points, guess, constrain_motion=course)
             if match is None and course:
                 if time.monotonic() < retry_until:
                     if self.scan is not None and not partial_view:
-                        match = self.registration.track_visible_walls(points, guess, retry_until)
+                        match = self.registration.track_visible_walls(points, guess, retry_until, course=scan["course"])
                     if match is None and time.monotonic() < retry_until:
                         match = self.registration.recover(points, guess, retry_until)
                     recovered = match is not None

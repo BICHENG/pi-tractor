@@ -561,6 +561,23 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertAlmostEqual(match.y, 0, delta=5)
         self.assertFalse(registration.full_support)
 
+    def test_two_mapped_walls_restore_the_heading_before_selecting_points(self):
+        along = np.arange(-100, 1090, CELL_MM)
+        occupied = np.zeros_like(self.grid.occupied)
+        walls = np.vstack((np.column_stack((along, np.full_like(along, -440))),
+                           np.column_stack((along, np.full_like(along, 600)))))
+        x, y = ((walls - self.grid.origin) // CELL_MM).T
+        occupied[y, x] = True
+        registration = Registration(Map(~occupied, occupied, self.grid.origin))
+        yaw = math.radians(6)
+        points = np.repeat(walls[walls[:, 0] >= 0], 2, axis=0)
+        points = points @ ((math.cos(yaw), -math.sin(yaw)), (math.sin(yaw), math.cos(yaw)))
+        guess = Pose(-AXLE_TO_LIDAR*math.cos(yaw), -AXLE_TO_LIDAR*math.sin(yaw), math.radians(-8))
+        course = {"left": {"mm": 600, "heading_deg": -6}, "right": {"mm": 440, "heading_deg": -6}}
+        corrected, _ = registration.track_visible_walls(points, guess, course=course)
+        self.assertAlmostEqual(math.degrees(corrected.yaw), 6, delta=1.5)
+        self.assertAlmostEqual(corrected.x, guess.x, delta=3)
+
     def test_recovered_scan_preserves_time_to_send_before_the_old_command_expires(self):
         runner = FieldRun.__new__(FieldRun)
         runner.pose, runner.radii, runner.grid = self.pose, TURN_RADII, self.grid

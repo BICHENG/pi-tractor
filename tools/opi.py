@@ -99,6 +99,7 @@ CVPILOT_FILES = [
     "bev_segmentation.py",
     "course_benchmark.py",
     "course_map.py",
+    "course_obstacles.py",
     "course_speed.py",
     "course_trial.py",
     "lidar_nav.py",

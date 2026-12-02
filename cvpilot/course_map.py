@@ -145,6 +145,7 @@ class Passage:
     side: int
     # Lateral offset in millimetres between the cluster center and the LiDAR origin.
     crossing_offset: float = 115
+    following_clearance: float = 55
 
     def coordinates(self, x: float, y: float) -> tuple[float, float]:
         c, s = math.cos(self.axis), math.sin(self.axis)
@@ -157,7 +158,7 @@ class Passage:
 
     def allows(self, pose: Pose) -> bool:
         ahead, lateral = self.relative(pose)
-        return abs(ahead) > 55 or lateral >= self.crossing_offset
+        return ahead < -55 or ahead > self.following_clearance or lateral >= self.crossing_offset
 
     def reached(self, pose: Pose) -> bool:
         ahead, lateral = self.relative(pose)
@@ -351,6 +352,8 @@ class _Match:
 class Registration:
     _offsets = np.array(list(product((-50, -25, 0, 25, 50), (-50, -25, 0, 25, 50), (-8, -4, 0, 4, 8))))
     _offset_cost = .045 * np.linalg.norm(_offsets[:, :2], axis=1) + .17 * np.abs(_offsets[:, 2])
+    _wall_shift = 32
+    _wall_turn = math.radians(4)
 
     def __init__(self, grid: Map):
         self.grid = grid
@@ -407,6 +410,25 @@ class Registration:
                 if match := self._fit(source, guess, alignment, constrain_motion):
                     self.full_support = match.full_support and range_limit == 2600
                     return match.pose, match.error
+        return None
+
+    def track_visible_walls(self, points: np.ndarray, guess: Pose, deadline: float = math.inf) -> tuple[Pose, float] | None:
+        self.full_support = False
+        ranges = np.linalg.norm(points, axis=1)
+        source = points[(ranges > 250) & (ranges < 2100)]
+        if len(source) < 56:
+            return None
+        x, y, yaw = guess.lidar()
+        a, b = math.cos(yaw), math.sin(yaw)
+        indices, squared = self._neighbors(source @ ((a, b), (-b, a)), np.array((x, y)))
+        source = source[self.wall_normals[1][indices] & (squared <= 42**2)]
+        if len(source) < 56:
+            return None
+        for alignment in self._align(source, np.array([guess.lidar()]), deadline):
+            match = self._fit(source, guess, alignment, True, verify_projection=True)
+            if (match is not None and math.dist(match.pose.lidar()[:2], (x, y)) <= self._wall_shift
+                    and abs(yaw_delta(match.pose.yaw, yaw)) <= self._wall_turn):
+                return match.pose, match.error
         return None
 
     def _align(self, source: np.ndarray, seeds: np.ndarray, deadline: float = math.inf):
@@ -490,7 +512,7 @@ class Registration:
         inliers = (residuals <= 70**2).mean()
         error = math.sqrt(float(np.median(residuals)))
         supported = inliers >= .58 and error <= 33
-        if not supported and (verify_projection or shift > 32 or turn > math.radians(4) or inliers < .45
+        if not supported and (verify_projection or shift > self._wall_shift or turn > self._wall_turn or inliers < .45
                               or not self._has_wall_support(indices, residuals, np.array((x, y)))):
             return None
         # The lattice expands many poses from this result. Keep its scalar math on the Python float path.

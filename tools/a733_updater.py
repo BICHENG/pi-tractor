@@ -30,6 +30,7 @@ PAYLOAD_PATHS = (
     "root/cvpilot/bev_segmentation.py",
     "root/cvpilot/course_benchmark.py",
     "root/cvpilot/course_map.py",
+    "root/cvpilot/course_obstacles.py",
     "root/cvpilot/course_speed.py",
     "root/cvpilot/course_trial.py",
     "root/cvpilot/lidar_nav.py",

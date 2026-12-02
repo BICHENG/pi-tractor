@@ -62,7 +62,7 @@ class SpeedCalibration:
             for row in data["bands"]:
                 target = row["target_cnt_s"]
                 peak, coast, radius = (row[key] for key in ("peak_cnt_s", "coast_mm", "min_turn_radius_mm"))
-                high_target = 3000 if mapped_line else HIGH_RATE
+                high_target = max_target if mapped_line else HIGH_RATE
                 if (type(target) is not int or not (500 <= target <= 1500 or HIGH_RATE <= target <= high_target)
                         or target > max_target
                         or not all(type(value) in (int, float) and math.isfinite(value) for value in (peak, coast, radius))

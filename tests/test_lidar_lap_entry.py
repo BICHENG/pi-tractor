@@ -20,14 +20,16 @@ from pathlib import Path
 import sys
 import time
 
-mode = sys.argv[3] if '--line' not in sys.argv else 'mapped'
 arguments = sys.argv[1:]
-if mode == 'mapped':
-    arguments[-1] = str(Path(arguments[-1]).resolve())
+mode = 'obstacle' if '--obstacles' in arguments else 'mapped' if '--line' in arguments else 'fixed'
+if '--line' in arguments:
+    i = arguments.index('--line') + 1
+    arguments[i] = str(Path(arguments[i]).resolve())
 assert arguments == {
     'fixed': ['--execute', '--benchmark', 'fixed', '--speed', '1000'],
-    'rolling': ['--execute', '--benchmark', 'rolling'],
     'mapped': ['--execute', '--benchmark', 'rolling', '--line', str(Path.cwd() / 'open-line.npz')],
+    'obstacle': ['--execute', '--benchmark', 'rolling', '--line', str(Path.cwd() / 'open-line.npz'),
+                 '--obstacles', '--colored-obstacles'],
 }[mode]
 run = Path('runs') / f'{mode}-fixture'
 run.mkdir(parents=True)
@@ -57,6 +59,7 @@ class LidarLapEntryTest(unittest.TestCase):
         script.write_text(FIXTURE, encoding="utf-8")
         self.server = WebSocketServer("127.0.0.1", 0, Path("unused"), self.root / "webui", ROOT / "config/chassis.ini")
         self.server.lidar_lap.open_line = self.root / "open-line.npz"
+        self.server.lidar_lap.open_line.with_suffix(".json").touch()
 
     def request(self, method="GET", origin="http://board", *, mode=None):
         headers = {"Origin": origin}
@@ -90,11 +93,11 @@ class LidarLapEntryTest(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as callers:
             self.assertEqual([result[1]["status"] for result in callers.map(self.request, ["POST", "POST"])],
                              ["active", "active"])
-        self.wait_for("run_id", "rolling-fixture")
+        self.wait_for("run_id", "obstacle-fixture")
         (self.root / "finish").touch()
         finished = self.wait_for("status", "lap_completed")
         self.assertEqual((finished["laps"], finished["parked"], finished["recording_complete"]), (3, True, True))
-        saved = json.loads((self.root / "runs/rolling-fixture/summary.json").read_text(encoding="utf-8"))
+        saved = json.loads((self.root / "runs/obstacle-fixture/summary.json").read_text(encoding="utf-8"))
         self.assertEqual((saved["status"], saved["laps"]), ("lap_completed", 3))
 
     def test_page_mode_selects_the_run_and_stays_fixed_until_it_finishes(self):
@@ -106,23 +109,23 @@ class LidarLapEntryTest(unittest.TestCase):
         (self.root / "finish").touch()
         self.wait_for("status", "lap_completed")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")
-        self.wait_for("run_id", "rolling-fixture")
+        self.wait_for("run_id", "obstacle-fixture")
         self.wait_for("status", "lap_completed")
 
-    def test_open_button_uses_configured_line_but_obstacle_button_uses_live_navigation(self):
+    def test_open_and_obstacle_buttons_share_the_configured_line(self):
         self.server.lidar_lap.open_line.touch()
         self.assertEqual(self.request("POST", mode="open")[1]["mode"], "open")
         self.wait_for("run_id", "mapped-fixture")
         (self.root / "finish").touch()
         self.wait_for("status", "lap_completed")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")
-        self.wait_for("run_id", "rolling-fixture")
+        self.wait_for("run_id", "obstacle-fixture")
         self.wait_for("status", "lap_completed")
 
     @unittest.skipUnless(os.name == "posix", "The board uses POSIX signals")
     def test_stop_signals_the_running_child_and_waits_for_its_result(self):
         self.request("POST")
-        self.wait_for("run_id", "rolling-fixture")
+        self.wait_for("run_id", "obstacle-fixture")
         self.assertIn(self.request("DELETE")[1]["status"], ("stopping", "interrupted"))
         self.request("DELETE")
         stopped = self.wait_for("status", "interrupted")

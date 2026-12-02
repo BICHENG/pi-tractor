@@ -19,6 +19,7 @@ if HAS_VISION_LIBRARIES:
     import numpy as np
 
     from course_map import AXLE_TO_LIDAR, CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
+    from course_obstacles import RoundObstacles
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
@@ -110,6 +111,53 @@ class LidarNavigationTest(unittest.TestCase):
         self.check_laps("rolling", (60,))
         self.check_laps("rolling", (60, 65))
 
+    def test_obstacle_positions_reset_and_a_live_red_marker_selects_the_right_side(self):
+        line = SimpleNamespace(xy=np.column_stack((np.arange(0, 1500, 20), np.zeros(75))),
+                               stations=np.arange(0, 1500, 20), length=3400, yaw=np.zeros(75))
+        registration = SimpleNamespace(grid=self.grid, distance_to_wall=np.full(self.grid.free.shape, 450))
+        scan = {"sequence": 20, "course": {"forward_deg": 90},
+                "points": [(9000 + a, 710) for a in range(-300, 301, 75)]}
+        obstacles = RoundObstacles(line, registration)
+        obstacles.camera = Mock()
+        obstacles.camera.read.return_value = SimpleNamespace(image=None, valid_until=time.monotonic() + 2)
+        obstacles.colors = {}
+        pose = Pose(0, 0, 0)
+        with patch("course_obstacles.pillar_color", return_value="RED"):
+            self.assertEqual(len(obstacles.observe(scan, pose)), 1)
+            self.assertEqual(len(obstacles.observe({**scan, "sequence": 21}, pose)), 0)
+        self.assertEqual(len(obstacles.summary()), 1)
+        steer, distance, passage = obstacles.ahead(pose, 0, 21, TURN_RADII, 0)
+        self.assertGreater(steer, 0)
+        self.assertGreater(distance, 650)
+        self.assertEqual(passage.side, -1)
+        _, distance, stale_passage = obstacles.ahead(pose, 0, 65, TURN_RADII, 0)
+        self.assertGreater(distance, 650)
+        self.assertIsNone(stale_passage)
+        self.assertEqual(RoundObstacles(line, registration).summary(), [])
+
+    def test_wall_maintenance_uses_repeated_views_and_ignores_interior_objects(self):
+        origin = (-200, -200)
+        values = np.full((60, 100), -5, dtype=np.int8)
+        values[(400 - origin[1]) // CELL_MM, :] = 6
+        evidence = CourseEvidence(values, origin)
+        registration = Registration(evidence.grid())
+        rows = []
+        for x in (0, 160, 320, 480):
+            pose = Pose(x, 0, 0)
+            world = [(p, 420) for p in range(570, 1580, 15)] + [(1040, 160)]
+            scan = []
+            for px, py in world:
+                dx = px - pose.lidar()[0]
+                scan.append((round(9000 + math.degrees(math.atan2(-py, dx))*100), round(math.hypot(dx, py))))
+            rows.append({"event": "scan", "pose": [pose.x, pose.y, pose.yaw], "registration_residual_mm": 7,
+                         "chassis": {"measured_encoder_rate": 0}, "previous_steer": 0,
+                         "frame": {"points": scan, "course": {"forward_deg": 90}}})
+        self.assertIs(evidence.maintained(registration, rows[:2]), evidence)
+        result = evidence.maintained(registration, rows)
+        self.assertGreater(result.values[31, 62], 0)
+        self.assertLess(result.values[18, 62], 0)
+        self.assertEqual(evidence.values[31, 62], -5)
+
     def check_laps(self, mode, blocked_scans, *, fitted=False, start_angle=0):
         home = Pose(0, 0, 0)
         idle = {"count": 0, "status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0,
@@ -167,7 +215,8 @@ class LidarNavigationTest(unittest.TestCase):
             gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
                                       reply_json=lambda reply: reply)
             args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark=mode, direction="ccw",
-                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None, reference=None)
+                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None, reference=None,
+                                   obstacles=False, colored_obstacles=False)
             if fitted:
                 args.reference = root
                 args.map.write_bytes(b"original input map")
@@ -494,6 +543,24 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertIsNotNone(registration.locate(np.repeat(wall_pair, 2, axis=0), guess))
         self.assertTrue(registration.full_support)
 
+    def test_tracking_uses_visible_static_wall_and_keeps_the_encoder_along_it(self):
+        wall_x = np.arange(80, 1020, CELL_MM)
+        end_y = np.arange(-400, 700, CELL_MM)
+        wall = np.column_stack((wall_x, np.full_like(wall_x, -320)))
+        end = np.column_stack((np.full_like(end_y, 1080), end_y))
+        occupied = np.zeros_like(self.grid.occupied)
+        x, y = ((np.vstack((wall, end)) - self.grid.origin) // CELL_MM).T
+        occupied[y, x] = True
+        registration = Registration(Map(~occupied, occupied, self.grid.origin))
+        returns = np.vstack((np.column_stack((np.arange(95, 880, 6), np.full(131, -320))),
+                             np.column_stack((np.full(240, 700), np.linspace(-290, 700, 240)))))
+        prior = Pose(-95, 12, 0)
+        self.assertIsNone(registration.locate(returns, prior, constrain_motion=True))
+        match, _ = registration.track_visible_walls(returns, prior)
+        self.assertAlmostEqual(match.x, prior.x, delta=2)
+        self.assertAlmostEqual(match.y, 0, delta=5)
+        self.assertFalse(registration.full_support)
+
     def test_recovered_scan_preserves_time_to_send_before_the_old_command_expires(self):
         runner = FieldRun.__new__(FieldRun)
         runner.pose, runner.radii, runner.grid = self.pose, TURN_RADII, self.grid
@@ -694,6 +761,14 @@ class LidarNavigationTest(unittest.TestCase):
                              1 / 500)
             with self.assertRaisesRegex(ValueError, "outside the measured calibration"):
                 calibration.current_limits(2300, 2000)
+            data = json.loads(profile.read_text(encoding="utf-8"))
+            data["bands"].append({"target_cnt_s": 3750, "peak_cnt_s": 4000, "coast_mm": 150, "min_turn_radius_mm": 900})
+            profile.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual(SpeedCalibration.load(profile, chassis, 5000, mapped_line=True).bands[-1].target, 3750)
+            with self.assertRaisesRegex(ValueError, "Invalid measured speed band"):
+                SpeedCalibration.load(profile, chassis, 3500, mapped_line=True)
+            with self.assertRaisesRegex(ValueError, "Invalid measured speed band"):
+                SpeedCalibration.load(profile, chassis, 5000)
             chassis.write_bytes(b"[drive.pid]\nkp = 0.8\n")
             with self.assertRaisesRegex(ValueError, "settings changed"):
                 calibration.check_chassis()

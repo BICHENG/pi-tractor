@@ -42,8 +42,8 @@ LIDAR_PREVIEW_POINT = struct.Struct("<HH")
 LIDAR_COURSE_PROTOCOL = "pi-tractor-course-v1"
 LIDAR_MAP_FILES = (Path("/run/pi-tractor-lidar-map.json"), Path("/var/lib/pi-tractor/course/latest-map.json"))
 LIDAR_LAP_ARGUMENTS = {
-    "open": ("--benchmark", "fixed", "--speed", "1000"),
-    "obstacle": ("--benchmark", "rolling"),
+    "open": (),
+    "obstacle": ("--obstacles", "--colored-obstacles"),
 }
 HTTP_REASONS = {
     200: "OK",
@@ -731,9 +731,11 @@ class LidarLapRun:
             if not self.program.is_file():
                 return {"status": "unavailable", "available": False}
             app = self.program.parent.parent
-            arguments = LIDAR_LAP_ARGUMENTS[mode]
-            if mode == "open" and self.open_line.is_file():
-                arguments = ("--benchmark", "rolling", "--line", str(self.open_line))
+            arguments = ("--benchmark", "fixed", "--speed", "1000")
+            if mode == "obstacle" or self.open_line.is_file():
+                if self.open_line.with_suffix(".json").is_file():
+                    arguments = ("--benchmark", "rolling")
+                arguments += ("--line", str(self.open_line), *LIDAR_LAP_ARGUMENTS[mode])
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-u", str(self.program), "--execute", *arguments],

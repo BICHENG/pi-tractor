@@ -71,6 +71,14 @@ class CourseBenchmarkTest(unittest.TestCase):
             self.assertIsNone(report["first_command_to_finish_confirmation_ms"])
             self.assertEqual(report["metrics"]["sweep_to_steer_write_ms"]["samples"], 0)
 
+    def test_average_lap_speed_uses_encoder_counts_at_the_crossings(self):
+        rows = [{"event": "scan", "frame": {"sequence": i, "scan_monotonic_ns": i * 100_000_000},
+                 "chassis": {"count": i * 300}, "pose": None, "registration_residual_mm": None,
+                 "observed_ns": i * 100_000_000, "registration_started_ns": i * 100_000_000,
+                 "registration_finished_ns": i * 100_000_000} for i in range(1, 14)]
+        rows.append({"event": "lap", "lap_ms": 1000, "crossing_monotonic_ns": 1_150_000_000})
+        self.assertEqual(evaluate(rows)["lap_average_cnt_s"], [3000])
+
     @unittest.skipUnless(find_spec("cv2") is not None, "Turn geometry requires OpenCV")
     def test_corner_response_compares_observed_yaw_with_steering_and_travel(self):
         rows = []

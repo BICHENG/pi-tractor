@@ -14,8 +14,8 @@ import time
 
 import numpy as np
 
-from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Goal, Map, Passage, Pose, Registration,
-                        move, plan, scan_points, yaw_delta)
+from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Goal, Map, ParkingSpot, Passage,
+                        Pose, Registration, move, plan, scan_points, yaw_delta)
 from course_speed import (COUNTS_PER_MM, FORWARD_COAST_MM, FORWARD_STOP_MM, SpeedCalibration, curvature, route_curvature,
                           stopping_distance)
 from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
@@ -109,6 +109,7 @@ def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points,
 class FieldRun:
     registration_full_support = True
     registration_valid = True
+    scan = None
     on_event = None
     motion_recorded = False
     drive_until = -math.inf
@@ -128,7 +129,6 @@ class FieldRun:
         self.on_pose = on_pose
         self.on_state = on_state
         self.on_event = on_event
-        self.scan = None
         self.radii = radii
         self.seq = -1
         self.count = 0
@@ -164,7 +164,8 @@ class FieldRun:
             if not scan:
                 time.sleep(.012)
                 continue
-            if self.passage is None and scan["course"].get("fov_deg") != 180:
+            course = self.passage is None or isinstance(self.passage, ParkingSpot)
+            if course and scan["course"].get("fov_deg") != 180:
                 raise TrialBlocked("LiDAR navigation requires the calibrated front 180-degree scan")
             observed_ns = time.monotonic_ns()
             self.seq = scan["sequence"]
@@ -179,14 +180,16 @@ class FieldRun:
             guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
             points = scan_points(scan, rate, self.previous_steer, radii)
             registration_started_ns = time.monotonic_ns()
-            match = (self.registration.locate(points, guess, constrain_motion=True)
-                     if self.passage is None else self.registration.locate(points, guess))
+            match = self.registration.locate(points, guess, constrain_motion=course)
             recovered = False
             drive_limit = math.inf if stationary(state) else self.drive_until
-            if match is None and self.passage is None:
+            if match is None and course:
                 retry_until = min(deadline, valid_until, drive_limit) - DRIVE_RESERVE_S
                 if time.monotonic() < retry_until:
-                    match = self.registration.recover(points, guess, retry_until)
+                    if self.scan is not None:
+                        match = self.registration.track_visible_walls(points, guess, retry_until)
+                    if match is None and time.monotonic() < retry_until:
+                        match = self.registration.recover(points, guess, retry_until)
                     recovered = match is not None
             if self.on_event is not None:
                 registration_finished_ns = time.monotonic_ns()

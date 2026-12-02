@@ -20,7 +20,7 @@ from course_speed import COUNTS_PER_MM, HIGH_RATE
 
 BENCHMARK_DIRECTORY = Path("/var/lib/pi-tractor/course/runs")
 MODES = ("fixed", "rolling")
-SOFTWARE_FILES = ("course_benchmark.py", "course_map.py", "course_speed.py",
+SOFTWARE_FILES = ("course_benchmark.py", "course_map.py", "course_obstacles.py", "course_speed.py",
                   "course_trial.py", "lidar_nav.py", "mapped_course.py", "bev_segmentation.py")
 SPEED_TOLERANCE = .15
 
@@ -159,6 +159,8 @@ def evaluate(events):
     scans = {}
     rejected = 0
     lap_times = []
+    lap_crossings = []
+    count_times, counts = [], []
     encoder = EncoderCalibration()
     corner = CornerResponse()
     for row in events:
@@ -176,6 +178,10 @@ def evaluate(events):
             measure["registration_ms"].append(elapsed_ms(row["registration_started_ns"], row["registration_finished_ns"]))
             measure["registration_residual_mm"].append(row["registration_residual_mm"])
             rejected += int(row["pose"] is None)
+            count = row.get("chassis", {}).get("count")
+            if type(count) is int:
+                count_times.append(row["observed_ns"])
+                counts.append(count)
         elif event == "command":
             sent, ack = row["sent_ns"], row["ack_ns"]
             if last_command is not None:
@@ -211,11 +217,29 @@ def evaluate(events):
                 measure["rolling_plan_ms"].append(elapsed)
         elif event == "lap":
             lap_times.append(row["lap_ms"])
+            lap_crossings.append(row.get("crossing_monotonic_ns"))
         elif event == "finish_confirmation" and finish_confirmation is None:
             finish_confirmation = row["monotonic_ns"]
     corner.finish_window()
+
+    def count_at(stamp):
+        index = bisect_left(count_times, stamp)
+        if index < len(count_times) and count_times[index] == stamp:
+            return counts[index]
+        if 0 < index < len(count_times):
+            fraction = (stamp - count_times[index-1]) / (count_times[index] - count_times[index-1])
+            return counts[index-1] + fraction * (counts[index] - counts[index-1])
+        return None
+
+    lap_rates = []
+    for duration, stamp in zip(lap_times, lap_crossings):
+        if not stamp or duration <= 0:
+            lap_rates.append(None)
+            continue
+        before, after = count_at(stamp - round(duration * 1e6)), count_at(stamp)
+        lap_rates.append(round((after - before) * 1000 / duration, 1) if before is not None and after is not None else None)
     return {"sampled_scans": len(scans), "rejected_registrations": rejected,
-            "lap_times_ms": lap_times,
+            "lap_times_ms": lap_times, "lap_average_cnt_s": lap_rates,
             "encoder_calibration": encoder.report(),
             "corner_response": corner.windows,
             "first_command_to_finish_confirmation_ms": elapsed_ms(first_command, finish_confirmation),

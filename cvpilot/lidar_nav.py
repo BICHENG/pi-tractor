@@ -563,7 +563,9 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             return forward_sweep(grid, pose, radii, points, travel, steer)
 
         # The search carries the last confirmed crossing, so the route cannot skip a gate.
-        sharp_turn = abs(yaw_delta(gates[first_gate].pose.yaw, pose.yaw)) >= math.pi / 3
+        next_pose = gates[first_gate].pose
+        sharp_turn = abs(yaw_delta(next_pose.yaw, pose.yaw)) >= math.pi / 3
+        distant_gate = math.hypot(next_pose.x - pose.x, next_pose.y - pose.y) >= 650
         ends = range(through - 1, first_gate - 1, -1)
         if sharp_turn:
             # Establish the turn first. The rolling worker can extend it as the car approaches.
@@ -574,11 +576,13 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             next_gate_only = last == first_gate
             if next_gate_only and sharp_turn and distance >= 400:
                 trials = ((145, 3.25), (90, 1.4), (52, 1.5))
+            elif next_gate_only and distant_gate:
+                trials = ((145, 2.65), (125, 1.55), (52, 2.0))
             elif next_gate_only:
                 trials = ((125, 1.55), (100, 2.0), (52, 2.0)) if distance >= 400 else ((52, 2.0),)
             else:
                 # Start rolling on two reachable gates if checking a third would delay departure.
-                trials = ((90, .45),) if last > first_gate + 1 else ((90, .45), (52, 1.0))
+                trials = ((90, .45),) if last > first_gate + 1 or distant_gate else ((90, .45), (52, 1.0))
             for spacing, budget in trials:
                 path, _ = plan(grid, pose, GatePassage(gate, grid, radii), radii=radii,
                                step_mm=spacing, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
@@ -617,6 +621,7 @@ class CourseContinuation:
         self.window, self.deadline, self.on_append = window, deadline, on_append
         self.future = None
         self.unavailable = False
+        self.retried = False
 
     def prefetch(self, pose: Pose, points: np.ndarray) -> None:
         end, index = self.window.path[-1].end, self.window.next_gate
@@ -642,6 +647,12 @@ class CourseContinuation:
         try:
             result = future.result()
         except (TrialBlocked, BrokenProcessPool) as error:
+            end = self.window.path[-1].end
+            if (isinstance(error, TrialBlocked) and not self.retried
+                    and math.hypot(end.x - pose.x, end.y - pose.y) >= 500):
+                self.retried = True
+                record("course_continuation_retry", next_gate=self.window.next_gate, reason=str(error))
+                return None
             self.unavailable = True
             record("course_continuation_unavailable", next_gate=self.window.next_gate, reason=str(error))
             return None
@@ -649,6 +660,7 @@ class CourseContinuation:
                 or not result.first_gate < result.next_gate <= len(self.gates) or not result.path):
             raise TrialBlocked("The route continuation does not join the verified endpoint")
         self.window = result
+        self.retried = False
         record("course_continuation", from_gate=result.first_gate, through_gate=result.next_gate,
                latency_ms=round((time.monotonic()-self.requested_at)*1000), limited_by=result.limited_by)
         if self.on_append is not None:

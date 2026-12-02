@@ -430,6 +430,23 @@ class LidarNavigationTest(unittest.TestCase):
                 rolling.prefetch(self.pose, points)
             self.assertEqual(planner.submit.call_args.args[-1], expected)
 
+    def test_rolling_route_retries_once_with_a_new_scan_while_prefix_remains(self):
+        gates = (CourseGate(Pose(690, 0, 0)), CourseGate(Pose(970, 0, 0), finish=True))
+        points = np.empty((0, 2))
+        deadline = time.monotonic()+5
+        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, points, deadline, gate_count=1)
+        planner = Mock()
+        planner.submit.return_value = Mock(done=lambda: True)
+        planner.submit.return_value.result.side_effect = TrialBlocked("The route planning deadline expired")
+        rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, deadline)
+        newer = np.array([[1000, 130]])
+        with patch("lidar_nav.record"):
+            self.assertIsNone(rolling(self.pose, points))
+            self.assertIsNone(rolling(self.pose, newer))
+            self.assertIsNone(rolling(self.pose, newer))
+        self.assertEqual(planner.submit.call_count, 2)
+        np.testing.assert_allclose(planner.submit.call_args.args[-2], [[1000 + self.pose.x-window.path[-1].end.x, 130]])
+
     def test_controller_rejoins_only_along_a_verified_forward_arc(self):
         end = move(self.pose, 900, 0)
         path = [Primitive(end, 900, 0)]

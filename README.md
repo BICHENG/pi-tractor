@@ -179,4 +179,4 @@ python tools/opi.py camera-status
 
 镜像基于 Orange Pi Zero 3W 的 Armbian Ubuntu 26.04 LTS，预装本次提交的底盘、视频和 Wi‑Fi 配网功能。首次配网时插入支持 AP 模式的 USB 无线网卡。
 
-使用项目镜像的板子每小时检查一次发布。下载通过校验后，应用在下次开机的服务启动前更新。Wi‑Fi、底盘标定、视频配置和录像留在原处。板级驱动、运行环境或配置结构变化需要新镜像。用 `journalctl -u a733-update-check -u a733-update-apply` 查看检查和安装记录。
+使用项目镜像的板子每小时检查一次发布。下载通过校验后，应用在下次开机的服务启动前更新。升级包包含 LiDAR 导航和评测代码。Wi‑Fi、底盘标定、视频配置、地图、赛线和实测记录保存在板上。板级驱动、运行环境或配置结构变化需要新镜像。用 `journalctl -u a733-update-check -u a733-update-apply` 查看检查和安装记录。

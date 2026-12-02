@@ -27,6 +27,11 @@ DATA_PATHS = (
     "root/config/chassis.ini",
     "root/cvpilot/cvpilot_config.json",
     "root/cvpilot/runs/recording.mp4",
+    "var/lib/pi-tractor/course/map.npz",
+    "var/lib/pi-tractor/course/open-line.npz",
+    "var/lib/pi-tractor/course/open-line.json",
+    "var/lib/pi-tractor/course/speed-calibration.json",
+    "var/lib/pi-tractor/course/runs/fixed-recorded/trace.jsonl",
     "var/lib/tailscale/tailscaled.state",
 )
 
@@ -130,6 +135,9 @@ class UpdaterTest(unittest.TestCase):
             updater.run(updater.apply_staged_update, self.root, self.state)
             updater.run(updater.apply_staged_update, self.root, self.state)
         self.assert_files(updater.PAYLOAD_PATHS, updated=True)
+        self.assert_files(tuple(f"root/cvpilot/{name}.py" for name in (
+            "course_benchmark", "course_map", "course_speed", "course_trial", "lidar_nav", "mapped_course",
+        )), updated=True)
         self.assert_files(DATA_PATHS)
         self.assert_revision(NEW)
         self.assertFalse((self.state / "pending").exists())

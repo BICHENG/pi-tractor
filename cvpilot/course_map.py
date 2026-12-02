@@ -217,67 +217,21 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
     return [], expanded
 
 
-def shoulder_blends(rays: np.ndarray) -> np.ndarray:
-    """Find short range ramps between a body echo and a nearby surface."""
-    angles, distances = rays.T
-    blends = np.zeros(len(rays), dtype=bool)
-    for low, high, direction in ((19820, 20380, 1), (33330, 33880, -1)):
-        anchors = (angles >= low) & (angles <= high) & (distances >= 42) & (distances <= 80)
-        for start in np.flatnonzero(anchors):
-            near = distances[[start, (start - direction) % len(rays)]]
-            if near.min() < 42 or near.max() > 82 or np.ptp(near) > 8:
-                continue
-            for count in (4, 3, 2):
-                indexes = (start + direction * np.arange(1, count + 4)) % len(rays)
-                if np.max(np.abs(np.diff(np.r_[angles[start], angles[indexes]]))) > 160:
-                    continue
-                middle, far = distances[indexes[:count]], distances[indexes[count:]]
-                if not (115 <= far.min() <= far.max() <= 190 and np.ptp(far) <= 6 and far.min() - near.max() >= 45):
-                    continue
-                steps = np.diff(np.r_[near[0], middle, far[0]])
-                if steps[0] > 4 and steps[-1] > 3 and (steps[1:-1] >= 10).all() and (steps <= 40).all():
-                    blends[indexes[:count]] = True
-                    break
-    # One ray at the right shoulder can blend the 60 mm body return into the farther plateau.
-    seam = (angles >= 21245) & (angles <= 21325) & (distances >= 100) & (distances <= 135)
-    for index in np.flatnonzero(seam):
-        if index < 2 or index + 4 > len(rays):
-            continue
-        angle_step = np.diff(angles[index-2:index+4])
-        if not ((-115 <= angle_step) & (angle_step <= -55)).all():
-            continue
-        near, far = distances[index+1:index+4], distances[index-2:index]
-        if (48 <= near.min() <= near.max() <= 72 and np.ptp(near) <= 12
-                and 210 <= far.min() <= far.max() <= 248 and np.ptp(far) <= 23):
-            blends[index] = True
-    return blends
-
-
 def scan_points(scan: dict, rate: float = 0, steer: float = 0, radii=TURN_RADII) -> np.ndarray:
-    rays = np.asarray(scan["points"], dtype=float)
-    radians = np.deg2rad(rays[:, 0] / 100 - scan["course"]["forward_deg"])
-    points = rays[:, 1, None] * np.column_stack((np.cos(radians), -np.sin(radians)))
-    valid = rays[:, 1] > 0
-    x, y = points.T
-    rear, nose, half_width = BODY_MM
-    inside_body = ((x >= rear - AXLE_TO_LIDAR) & (x <= nose - AXLE_TO_LIDAR) & (np.abs(y) < half_width))
-    # Repeatable right- and left-rear returns from the chassis within the near field.
-    self_return = (x < -70) & (rays[:, 1] < 205)
-    self_return |= (x < 0) & (np.abs(y) < 90) & (rays[:, 1] < 125)
-    if len(rays) >= 7:
-        # The scanner sees the body on both rear shoulders. At an edge, one or two
-        # rays can blend the repeatable 60 mm return with the scene behind it.
-        angles, distance = rays.T
-        for low, high, side in ((20050, 20290, 1), (33540, 33750, -1)):
-            inside = (angles >= low) & (angles <= high)
-            nearer = np.minimum.reduce([np.roll(distance, side*i) for i in (1, 2, 3)])
-            farther = np.maximum.reduce([np.roll(distance, -side*i) for i in (1, 2, 3)])
-            self_return |= (inside & (nearer >= 42) & (nearer <= 82) & (farther >= 155)
-                            & (distance > nearer + 8) & (distance < np.minimum(152, farther - 14)))
-        self_return |= shoulder_blends(rays)
-    valid &= ~(self_return & inside_body)
-    if rate:
-        travel = np.linspace(-rate / scan["hz"], 0, len(points))
+    angles, distance = np.asarray(scan["points"], dtype=float).reshape(-1, 2).T
+    forward_cd = scan["course"]["forward_deg"] * 100
+    bearing = (angles - forward_cd + 18000) % 36000 - 18000
+    valid = (distance > 0) & (np.abs(bearing) <= 9000)
+    radians = np.deg2rad(bearing[valid] / 100)
+    points = distance[valid, None] * np.column_stack((np.cos(radians), -np.sin(radians)))
+    if rate and len(points):
+        if "sweep_end_cd" in scan:
+            # A front sector occupies part of the revolution. Use the original sweep endpoint for de-skew.
+            phase = (scan["sweep_direction"] * (scan["sweep_end_cd"] - angles[valid])) % 36000 / 36000
+            travel = -rate / scan["hz"] * phase
+        else:
+            travel = np.linspace(-rate / scan["hz"], 0, len(angles))[valid]
+        x, y = points.T
         curvature = -steer / (radii[0] if steer < 0 else radii[1])
         if abs(curvature) < 1e-9:
             points[:, 0] += travel
@@ -287,7 +241,7 @@ def scan_points(scan: dict, rate: float = 0, steer: float = 0, radii=TURN_RADII)
             moved_x = sine / curvature + AXLE_TO_LIDAR * (cosine - 1)
             moved_y = (1 - cosine) / curvature + AXLE_TO_LIDAR * sine
             points = np.column_stack((moved_x + cosine*x - sine*y, moved_y + sine*x + cosine*y))
-    return points[valid]
+    return points
 
 
 class Registration:

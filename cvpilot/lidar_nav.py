@@ -109,7 +109,7 @@ class CourseEvidence:
     def observe(self, pose: Pose, scans: list[np.ndarray]) -> None:
         cells, sums = [], []
         for cloud in scans:
-            # scan_points has already removed the calibrated chassis returns.
+            # scan_points has already limited the cloud to the calibrated front sector.
             r = np.linalg.norm(cloud, axis=1)
             cloud = cloud[(r > 0) & (r <= 3600)]
             cells.append(np.floor(cloud / 16).astype(int))
@@ -650,6 +650,8 @@ def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None 
 
 
 def reverse_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray):
+    if not (points[:, 0] < -AXLE_TO_LIDAR).any():
+        raise TrialBlocked("A reverse path requires live rear clearance")
     reference = Waypoint(start.x, start.y, start.yaw)
     mapped = map_points(points, start) if lap.route is not None else None
     for distance in (55, 75, REVERSE_DISTANCE_MM - REVERSE_BRAKE_MM):
@@ -1096,7 +1098,7 @@ def main() -> int:
     parser.add_argument("--map", required=True, type=Path, help="Load or save the reusable course map")
     parser.add_argument("--direction", choices=("ccw","cw"), default="ccw")
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--allow-reverse", action="store_true", help="Allow checked reverse maneuvers within one second per lap")
+    parser.add_argument("--allow-reverse", action="store_true", help="Allow up to one second per lap when rear clearance is observed")
     parser.add_argument("--new-lap", action="store_true", help="Reuse the map and start a lap at the current parked pose")
     parser.add_argument("--speed-calibration", type=Path, help="Measured braking and turning limits for this chassis")
     parser.add_argument("--seconds", type=int, choices=range(15,241), default=180, metavar="15–240")

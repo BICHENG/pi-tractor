@@ -23,7 +23,7 @@ if HAS_VISION_LIBRARIES:
     from course_trial import TrialBlocked
     from lidar_nav import (CourseContinuation, CourseEvidence, Lap, MapPreview, Waypoint, forward_sweep, get_plan,
                            plan_course_window, refresh_saved_clearance)
-    from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, live_arc_clear, rear_clearance_exit
+    from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
 class StraightGoals:
@@ -76,50 +76,23 @@ class LidarNavigationTest(unittest.TestCase):
         with self.assertRaises(TrialBlocked):
             get_plan(self.grid, self.pose, goals, TURN_RADII, points)
 
-    def test_shoulder_ramp_removes_inner_returns_and_keeps_an_isolated_obstacle(self):
-        plateau = [(34035, 145), (33952, 146), (33869, 148), (33786, 144)]
-        body = [(33537, 63), (33453, 54), (33370, 53), (33287, 54)]
-        for middle, kept in (([(33703, 119), (33620, 89)], {144}), ([(33695, 108)], {108, 144})):
-            with self.subTest(middle=middle):
-                points = scan_points({"points": plateau + middle + body, "course": {"forward_deg": 90.9}})
-                distances = {round(distance) for distance in np.linalg.norm(points, axis=1)}
-                self.assertTrue(kept <= distances, distances)
-                self.assertTrue({119, 89}.isdisjoint(distances), distances)
+    def test_front_sector_uses_the_calibrated_heading_and_keeps_near_obstacles(self):
+        rays = [(35900, 42), (10, 400), (8900, 500), (8901, 600), (26900, 700), (26899, 800), (17900, 900)]
+        points = scan_points({"points": rays, "course": {"forward_deg": 359}})
+        np.testing.assert_allclose(np.linalg.norm(points, axis=1), [42, 400, 500, 700])
+        np.testing.assert_allclose(points[[0, 2, 3]], [[42, 0], [0, -500], [0, 700]], atol=1e-10)
 
-    def test_chassis_return_filter_preserves_points_beyond_the_body(self):
-        points = scan_points({"points": [(32490, 170), (32490, 150)], "course": {"forward_deg": 90.9}})
-        self.assertEqual([round(distance) for distance in np.linalg.norm(points, axis=1)], [170])
+    def test_front_sector_uses_timing_from_the_complete_revolution(self):
+        points = scan_points({"points": [(18090, 100), (9090, 500), (90, 200)],
+                              "course": {"forward_deg": 90.9}, "hz": 10,
+                              "sweep_direction": -1, "sweep_end_cd": 90}, rate=360)
+        np.testing.assert_allclose(points, [[-18, -100], [491, 0], [0, 200]], atol=1e-10)
 
-    def test_right_shoulder_seam_requires_near_and_far_surfaces(self):
-        nearby_obstacle = (22700, 198)
-        far = [(21464, 225), (21381, 234)]
-        seam = (21298, 113)
-        near = [(21215, 62), (21132, 57), (21049, 59), (20966, 64)]
-        for rays, blend in (([nearby_obstacle] + far + [seam] + near, True),
-                            ([nearby_obstacle] + [(21464, 165)] + far[1:] + [seam] + near, False),
-                            ([nearby_obstacle] + far + [seam] + near[1:], False)):
-            with self.subTest(rays=rays):
-                points = scan_points({"points": rays, "course": {"forward_deg": 90.9}})
-                distances = {round(distance) for distance in np.linalg.norm(points, axis=1)}
-                self.assertEqual(113 not in distances, blend)
-                self.assertIn(198, distances)
-
-    def test_forward_can_leave_a_rear_return_without_releasing_the_other_clearance_checks(self):
-        rear = np.array([[-152., -137.]])
-        self.assertFalse(live_arc_clear(rear, 63, 0, TURN_RADII, margin=8))
-        self.assertTrue(rear_clearance_exit(rear, 63, 0, TURN_RADII, 8))
-        runner = FieldRun.__new__(FieldRun)
-        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
-        runner.passage = Waypoint(63, 0, 0)
-        runner.previous_steer = -1
-        self.assertFalse(runner.feasible(rear, 63, 0, margin=8, departing_rear=True))
-        runner.previous_steer = 0
-        self.assertTrue(runner.feasible(rear, 63, 0, margin=8, departing_rear=True))
-        for points, travel, steer in ((rear, 32, 0), (rear, -63, 0), (rear, 63, -.65),
-                                      (np.array([[-152., -129.]]), 63, 0),
-                                      (np.vstack((rear, (155., 0.))), 63, 0)):
-            with self.subTest(points=points, travel=travel, steer=steer):
-                self.assertFalse(rear_clearance_exit(points, travel, steer, TURN_RADII, 8))
+    def test_a_forward_scan_cannot_verify_a_reverse_path(self):
+        points = scan_points({"points": [(0, 600), (18000, 900)], "course": {"forward_deg": 0}})
+        with self.assertRaisesRegex(TrialBlocked, "requires live rear clearance"):
+            check_reverse_sweep(self.grid, self.pose, Waypoint(-55, 0, 0),
+                                Primitive(Pose(-55, 0, 0), -55, 0), points, 10)
 
     def test_course_search_does_not_accept_a_path_after_its_deadline(self):
         now = 0
@@ -238,7 +211,7 @@ class LidarNavigationTest(unittest.TestCase):
                 runner.previous_steer = 0
                 runner.passage = Waypoint(end.x, end.y, end.yaw, radius=1)
                 runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, 1))
-                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin, departing_rear: sweep <= 55)
+                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep <= 55)
                 runner.drive = Mock(side_effect=lambda *args: setattr(runner, "pose", end))
                 runner.halt = Mock()
 

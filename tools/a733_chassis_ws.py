@@ -441,6 +441,12 @@ def lidar_forward_angle(config_path: Path) -> float | None:
     return angle if angle is not None and 0 <= angle < 360 else None
 
 
+def lidar_front_sweep(points: list[tuple[int, int]], forward_deg: float) -> list[tuple[int, int]]:
+    forward_cd = forward_deg * 100
+    return [(angle, distance) for angle, distance in points
+            if abs((angle - forward_cd + 18000) % 36000 - 18000) <= 9000]
+
+
 def fit_wall_segments(points: list[tuple[float, float]]) -> Iterator[list[int]]:
     if len(points) < 9:
         return
@@ -536,6 +542,8 @@ class LidarPreview:
             updated, scan, encoded = self.latest
             age = now - updated
             if age <= 0.55:
+                if scan["course"] is None:
+                    return {"status": "uncalibrated"}, b""
                 return {"status": "live", "age_ms": round(age * 1000), **scan}, encoded
             return {"status": "no_scan"}, b""
         if self.thread is not None and now - self.started_at > 2:
@@ -638,9 +646,15 @@ class LidarPreview:
                         next_speed_command = last_scan + 1.0
                     # Match the reference's upside-down mount while preserving acquisition order.
                     if LIDAR_MOUNT_INVERTED:
-                        points = [(36000 - angle, distance) for angle, distance in points]
+                        points = [((-angle) % 36000, distance) for angle, distance in points]
+                    sweep_end_cd = points[-1][0]
+                    course = None
+                    if self.forward_deg is not None:
+                        points = lidar_front_sweep(points, self.forward_deg)
+                        course = {**lidar_course(points, self.forward_deg), "fov_deg": 180}
+                    else:
+                        points = []
                     encoded = b"".join(LIDAR_PREVIEW_POINT.pack(*point) for point in points)
-                    course = lidar_course(points, self.forward_deg) if self.forward_deg is not None else None
                     current_uart_errors = uart_errors(fd)
                     uart_error_count = None
                     if initial_uart_errors is not None and current_uart_errors is not None:
@@ -648,6 +662,7 @@ class LidarPreview:
                     with self.changed:
                         self.sequence += 1
                         scan = {"sequence": self.sequence, "hz": hz, "points": points, "course": course,
+                                "sweep_end_cd": sweep_end_cd, "sweep_direction": -1 if LIDAR_MOUNT_INVERTED else 1,
                                 "crc_errors": parser.crc_errors, "dropped_sweeps": parser.dropped_sweeps,
                                 "uart_errors": uart_error_count}
                         self.latest = last_scan, scan, encoded
@@ -1088,7 +1103,11 @@ def self_check() -> None:
         y_limit = (670 if dy > 0 else -300) / dy if abs(dy) > 1e-9 else math.inf
         rays.append(((angle + 91) % 360 * 100, round(min(x_limit, y_limit))))
     rays.sort(reverse=True)
-    course = lidar_course(rays, 91)
+    front_rays = lidar_front_sweep(rays, 91)
+    assert len(front_rays) == 181 and front_rays[0][0] == 18100 and front_rays[-1][0] == 100
+    assert lidar_front_sweep([(35900, 100), (8900, 200), (26900, 300), (26899, 400), (17900, 500)], 359) == [
+        (35900, 100), (8900, 200), (26900, 300)]
+    course = lidar_course(front_rays, 91)
     assert abs(course["front_mm"] - 1250) <= 3
     assert abs(course["left"]["mm"] - 670) <= 5
     assert abs(course["right"]["mm"] - 300) <= 5

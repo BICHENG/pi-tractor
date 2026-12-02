@@ -36,7 +36,8 @@ def fetch_scan() -> tuple[dict, float]:
             scan = json.load(response)
     finally:
         conn.close()
-    if scan.get("status") != "live" or scan["hz"] < 8 or scan["age_ms"] > 135:
+    if (scan.get("status") != "live" or not scan.get("course") or not scan.get("points")
+            or scan["hz"] < 8 or scan["age_ms"] > 135):
         return {}, 0
     return scan, requested_at - scan["age_ms"] / 1000 + SCAN_DEADLINE_S
 

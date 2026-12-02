@@ -946,7 +946,7 @@ function renderLidar(data){
   const status = $("lidarStatus");
   const labels = {
     live:"扫描中", waiting:"等待扫描", no_scan:"雷达暂无完整扫描",
-    serial_error:"雷达串口不可用", unconfigured:"板端未配置雷达", offline:"雷达预览连接中断"
+    serial_error:"雷达串口不可用", unconfigured:"板端未配置雷达", uncalibrated:"等待车头方向校准", offline:"雷达预览连接中断"
   };
   if(status.dataset.state !== data.status){
     status.dataset.state = data.status;
@@ -968,7 +968,7 @@ function renderLidar(data){
   text("lidarFront", distance(geometry?.front_mm));
   text("lidarLeft", distance(geometry?.left?.mm));
   text("lidarRight", distance(geometry?.right?.mm));
-  text("lidarAlignment", Number.isFinite(lidarForwardDeg) ? "图上方为前向，距离从雷达中心起算。" : "正在读取车头方向。");
+  text("lidarAlignment", Number.isFinite(lidarForwardDeg) ? "上方为车头，显示前方 180°。" : "正在读取车头方向。");
   if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) scheduleLidarDraw();
 }
 function connectLidar(){

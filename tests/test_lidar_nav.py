@@ -193,6 +193,8 @@ class LidarNavigationTest(unittest.TestCase):
             self.assertEqual(benchmark.summary["stops"]["planned"], int(bool(blocked_scans)))
             if len(blocked_scans) > 1:
                 self.assertEqual(benchmark.summary["status"], "blocked")
+                slam.evidence.save.assert_called_once()
+                self.assertEqual(slam.evidence.save.call_args.args[0], benchmark.map)
             else:
                 self.assertGreater(runner.drive.call_count, 425 if start_angle else 300)
                 self.assertEqual(benchmark.summary["laps"], 3)

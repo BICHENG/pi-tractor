@@ -817,7 +817,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         benchmark.emit("finish_confirmation", count=state["count"],
                        distance_mm=math.hypot(runner.pose.x - home.x, runner.pose.y - home.y))
     slam.evidence.save(benchmark.map, laps, runner.pose, status)
-    if parked and args.reference is None:
+    if parked and args.reference is None and (line is not None or status == "lap_completed"):
         slam.evidence.save(args.map, laps, runner.pose, status)
     report = benchmark.finish(status, parked=parked, laps=len(laps.times), reason=reason,
                               stops={"planned": laps.recoveries, "protection": int(status == "blocked")})

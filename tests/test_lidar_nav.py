@@ -299,6 +299,18 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertGreater(max(abs(step.end.y) for step in path.path), 140)
         self.assertFalse(self.grid.occupied.any())
 
+    def test_local_plan_explores_the_detour_before_entering_the_short_approach(self):
+        near = Waypoint(300, 0, 0)
+        beyond = Waypoint(710, 235, 0)
+        live = np.array([(535, y) for y in range(-30, 31, 10)])
+
+        target, corner, path = get_plan(self.grid, self.pose, StraightGoals(near, beyond), TURN_RADII, live)
+
+        self.assertEqual(target, beyond)
+        self.assertFalse(corner)
+        self.assertTrue(live_path_clear(live, self.pose, path, TURN_RADII))
+        self.assertTrue(beyond.reached(path[-1].end))
+
     def test_a_verified_first_gate_can_be_followed_while_the_next_is_unavailable(self):
         gates = (CourseGate(Pose(250, 0, 0)), CourseGate(Pose(540, 1700, 0), finish=True))
         pose = Pose(self.pose.x, self.pose.y, np.float64(self.pose.yaw))

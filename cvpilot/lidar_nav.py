@@ -653,6 +653,9 @@ class CourseContinuation:
 
 
 def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None = None):
+    if points is not None:
+        grid = live_planning_grid(grid, start, points)
+
     @cache
     def first_step(travel, steer):
         return points is None or forward_sweep(grid, start, radii, points, travel, steer)
@@ -670,8 +673,6 @@ def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None 
         if not corner and points is not None:
             a, b = math.cos(lap.heading), math.sin(lap.heading)
             for goal in goals:
-                if progress := straight_progress(grid, start, goal, radii, points):
-                    return goal, False, [progress]
                 ahead = round(a * (goal.x-start.x) + b * (goal.y-start.y))
                 if ahead >= 350:
                     tiers.setdefault(ahead, []).append(goal)
@@ -679,6 +680,10 @@ def get_plan(grid: Map, start: Pose, lap: Lap, radii, points: np.ndarray | None 
         groups.append((goals, False))
         cost = clearance_cost(grid) if tiers else None
         for targets, extended in groups:
+            if not corner and points is not None:
+                for goal in targets:
+                    if progress := straight_progress(grid, start, goal, radii, points):
+                        return goal, False, [progress]
             group = WaypointGroup(targets)
             for step in (75, 54):
                 path, _ = plan(grid, start, group, step_mm=step, radii=radii, max_nodes=2000 if extended else 7900,

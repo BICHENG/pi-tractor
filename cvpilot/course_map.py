@@ -239,6 +239,14 @@ class Map:
         return Map(self.free, occupied, self.origin, margin=self.margin, body=self.body)
 
 
+def map_grid_payload(cells: np.ndarray, origin) -> dict:
+    height, width = cells.shape
+    flat = np.sign(cells).ravel()
+    boundaries = np.r_[0, np.flatnonzero(flat[1:] != flat[:-1]) + 1, len(flat)]
+    return {"origin": list(origin), "mm": CELL_MM, "width": width, "height": height,
+            "runs": np.column_stack((flat[boundaries[:-1]], np.diff(boundaries))).ravel().tolist()}
+
+
 def assemble(views, origin: tuple[float, float], shape: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
     """Build free and hit masks from (LiDAR X, Y, yaw, body-relative hits) views."""
     free = np.zeros(shape, np.uint8)

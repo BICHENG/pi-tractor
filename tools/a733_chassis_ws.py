@@ -716,9 +716,35 @@ class LidarLapRun:
         self.lock = threading.Lock()
         self.process: subprocess.Popen[str] | None = None
         self.info: dict[str, Any] = {"status": "idle"}
+        self.saved_preview = None
 
     def _view(self) -> dict[str, Any]:
         return {**self.info, "available": self.program.is_file()}
+
+    def course_preview(self):
+        source = self.open_line.with_name("map.npz")
+        try:
+            stamps = source.stat().st_mtime_ns, self.open_line.stat().st_mtime_ns
+            if self.saved_preview is not None and self.saved_preview[0] == stamps:
+                return self.saved_preview[1]
+            import numpy as np
+            from cvpilot.course_map import CELL_MM, LapLine, map_grid_payload
+
+            with np.load(source, allow_pickle=False) as data:
+                if int(data["resolution_mm"]) != CELL_MM:
+                    return None
+                grid = map_grid_payload(data["evidence"], data["origin"].tolist())
+                pose = data["pose"].tolist()
+            line = LapLine(self.open_line)
+        except (OSError, ValueError, KeyError, ImportError):
+            return None
+        payload = {"status": "parked", "updated_ms": max(stamps) // 1000000, "grid": grid,
+                   "line": np.vstack((line.xy, line.xy[:1])).tolist(),
+                   "gate": [line.start.x, line.start.y, line.start.yaw],
+                   "start": [line.parking.x, line.parking.y], "pose": pose,
+                   "planned": [], "trace": [], "laps": 0}
+        self.saved_preview = stamps, payload
+        return payload
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -731,11 +757,7 @@ class LidarLapRun:
             if not self.program.is_file():
                 return {"status": "unavailable", "available": False}
             app = self.program.parent.parent
-            arguments = ("--benchmark", "fixed", "--speed", "1000")
-            if mode == "obstacle" or self.open_line.is_file():
-                if self.open_line.with_suffix(".json").is_file():
-                    arguments = ("--benchmark", "rolling")
-                arguments += ("--line", str(self.open_line), *LIDAR_LAP_ARGUMENTS[mode])
+            arguments = ("--benchmark", "rolling", "--line", str(self.open_line), *LIDAR_LAP_ARGUMENTS[mode])
             try:
                 process = subprocess.Popen(
                     [sys.executable, "-u", str(self.program), "--execute", *arguments],
@@ -1001,7 +1023,15 @@ class WebSocketServer:
                     continue
                 break
             else:
-                body = b'{"status":"waiting"}'
+                preview = self.lidar_lap.course_preview() or {"status": "waiting"}
+                body = json.dumps(preview, separators=(",", ":")).encode()
+            if b'"grid":' in body and b'"line":' not in body:
+                preview = self.lidar_lap.course_preview()
+                if preview is not None:
+                    data = json.loads(body)
+                    if data.get("grid", {}).get("origin") == preview["grid"]["origin"]:
+                        body = json.dumps({**data, "line": preview["line"], "gate": preview["gate"]},
+                                          separators=(",", ":")).encode()
             conn.sendall(http_response(200, body, "application/json; charset=utf-8", method=method))
             return
         if target not in ("/", "/index.html"):

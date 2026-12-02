@@ -122,17 +122,15 @@ python tools/qualify_runs.py <基线CSV> <候选CSV>
 
 ### LiDAR 绕圈与回放
 
-从预定停车的直道位置起跑。在板端网页的 LiDAR 场地地图选择「开放测试」或「避障测试」，再点击「开始三圈」。开放测试固定 1000 cnt/s，避障测试使用已启用的调速表，并允许在确认倒车通路后短退。第三圈回起点停稳，运行时也可点击「停车」。各圈用时显示在地图下，运行记录与地图保存在 `/var/lib/pi-tractor/course/`。
+从直道中段的靠边停位起跑。在板端网页的 LiDAR 场地地图选择「开放测试」或「避障测试」，再点击「开始三圈」。两个模式共同使用保存的围挡图、拟合赛线和实测调速表。避障测试会登记本轮障碍并按实时雷达选择通路。前两圈通过计圈线后继续沿赛线行驶，第三圈驶入起停位。地图标出计圈线、起停位和实车轨迹，各圈用时显示在下方。
 
-在车载板上可运行固定 530 cnt/s 的三圈评测基线：
+在车载板上可用当前赛线和调速表预检：
 
 ```bash
-PYTHONPATH=/root python3 ~/cvpilot/lidar_nav.py --execute
+PYTHONPATH=/root python3 ~/cvpilot/lidar_nav.py
 ```
 
-加上 `--speed 1000` 可按固定目标 1000 cnt/s 跑圈。省略 `--execute` 可做驻车预检。有真车标定时，用 `--benchmark rolling` 评测调速。
-
-控制器从车头前方 180° 的扫圈中选择能刹停的前进弧。行驶中记录扫描和轨迹，停车后更新地图。运行报告也记录从直道扫描估算的编码器比例。
+加上 `--execute` 启动绕圈。控制器从车头前方 180° 的扫圈中检查行驶与制动净空。运行记录保存在 `/var/lib/pi-tractor/course/`。完成圈数并确认停稳后，程序用重复观测到的固定墙面更新地图。
 
 ```bash
 python3 cvpilot/lidar_nav.py --replay <运行目录>/trace.jsonl --output replay-map.npz

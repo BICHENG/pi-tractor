@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,12 +22,11 @@ import sys
 import time
 
 arguments = sys.argv[1:]
-mode = 'obstacle' if '--obstacles' in arguments else 'mapped' if '--line' in arguments else 'fixed'
+mode = 'obstacle' if '--obstacles' in arguments else 'mapped'
 if '--line' in arguments:
     i = arguments.index('--line') + 1
     arguments[i] = str(Path(arguments[i]).resolve())
 assert arguments == {
-    'fixed': ['--execute', '--benchmark', 'fixed', '--speed', '1000'],
     'mapped': ['--execute', '--benchmark', 'rolling', '--line', str(Path.cwd() / 'open-line.npz')],
     'obstacle': ['--execute', '--benchmark', 'rolling', '--line', str(Path.cwd() / 'open-line.npz'),
                  '--obstacles', '--colored-obstacles'],
@@ -61,7 +61,7 @@ class LidarLapEntryTest(unittest.TestCase):
         self.server.lidar_lap.open_line = self.root / "open-line.npz"
         self.server.lidar_lap.open_line.with_suffix(".json").touch()
 
-    def request(self, method="GET", origin="http://board", *, mode=None):
+    def request(self, method="GET", origin="http://board", *, mode=None, target="/lidar/run"):
         headers = {"Origin": origin}
         if mode is not None:
             headers["X-Pi-Tractor-Lidar-Mode"] = mode
@@ -72,7 +72,7 @@ class LidarLapEntryTest(unittest.TestCase):
             served = pool.submit(self.server._handle, server)
             http = HTTPConnection("board")
             http.sock = client
-            http.request(method, "/lidar/run", headers=headers)
+            http.request(method, target, headers=headers)
             response = http.getresponse()
             body = response.read()
             served.result(timeout=2)
@@ -105,7 +105,7 @@ class LidarLapEntryTest(unittest.TestCase):
         self.assertEqual(self.request("GET", mode="open")[1]["status"], "idle")
         self.assertEqual(self.request("POST", mode="open")[1]["mode"], "open")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "open")
-        self.wait_for("run_id", "fixed-fixture")
+        self.wait_for("run_id", "mapped-fixture")
         (self.root / "finish").touch()
         self.wait_for("status", "lap_completed")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")
@@ -121,6 +121,26 @@ class LidarLapEntryTest(unittest.TestCase):
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")
         self.wait_for("run_id", "obstacle-fixture")
         self.wait_for("status", "lap_completed")
+
+    def test_map_shows_the_saved_course_before_the_first_run(self):
+        import numpy as np
+
+        np.savez(self.root / "map.npz", evidence=[[-8, 8], [0, -8]], origin=[-20, -20],
+                 resolution_mm=20, pose=[0, -50, 0])
+        angles = np.linspace(0, 2*np.pi, 48, endpoint=False)
+        np.savez(self.server.lidar_lap.open_line, s_m=.1*angles, x_m=.1*np.sin(angles),
+                 y_m=-.1*np.cos(angles), yaw_rad=angles, curvature_m_inv=np.full(48, 10.0),
+                 lap_length_m=.2*np.pi, parking_pose_mm=[0, -140, 0])
+
+        with patch("a733_chassis_ws.LIDAR_MAP_FILES", (self.root / "no-run-map.json",)):
+            status, payload = self.request(target="/lidar/map")
+
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["grid"]["runs"], [-1, 1, 1, 1, 0, 1, -1, 1])
+        self.assertEqual(payload["gate"], [0, -100, 0])
+        self.assertEqual(payload["start"], [0, -140])
+        self.assertEqual(payload["trace"], [])
+        self.assertEqual(payload["line"][0], payload["line"][-1])
 
     @unittest.skipUnless(os.name == "posix", "The board uses POSIX signals")
     def test_stop_signals_the_running_child_and_waits_for_its_result(self):

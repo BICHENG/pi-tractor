@@ -192,18 +192,18 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
   <div class="sensor-heading">
     <h2>激光雷达</h2>
     <div class="lidar-view-tabs" role="group" aria-label="激光雷达视图">
-      <button id="lidarScanTab" type="button" aria-controls="lidarScanView" aria-pressed="true">点云</button>
-      <button id="lidarMapTab" type="button" aria-controls="lidarMapView" aria-pressed="false">地图</button>
+      <button id="lidarScanTab" type="button" aria-controls="lidarScanView" aria-pressed="false">点云</button>
+      <button id="lidarMapTab" type="button" aria-controls="lidarMapView" aria-pressed="true">地图</button>
     </div>
   </div>
-  <div id="lidarMapView" hidden>
+  <div id="lidarMapView">
     <div class="row lidar-map-header">
       <div class="row"><span id="lidarMapStatus" class="pill" role="status">等待地图</span></div>
       <div class="row">
         <span id="lidarMapProgress" class="lidar-stat"></span>
         <select id="lidarLapMode" aria-label="绕圈模式" disabled>
-          <option value="open">开放测试（定速 1000）</option>
-          <option value="obstacle">避障测试（自动调速）</option>
+          <option value="open">开放测试</option>
+          <option value="obstacle">避障测试</option>
         </select>
         <button id="lidarLapAction" type="button" class="selected" disabled>开始三圈</button>
       </div>
@@ -211,13 +211,14 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
     <p id="lidarLapMessage" class="lidar-stat" role="status">以直道中段靠边为起终点</p>
     <div class="lidar-map-layout">
       <div>
-        <canvas id="lidarMapPlot" role="img" aria-label="场地自由区、障碍、规划路线和实车轨迹，坐标单位为米"></canvas>
+        <canvas id="lidarMapPlot" role="img" aria-label="场地围挡、赛线、计圈线、起停位和实车轨迹，坐标单位为米"></canvas>
         <ul class="lidar-map-legend" aria-label="地图图例">
-          <li><span class="map-key" style="--map-color:#dcebea"></span>已观测自由区</li>
-          <li><span class="map-key" style="--map-color:#26384c"></span>障碍与围挡</li>
+          <li><span class="map-key" style="--map-color:#dcebea"></span>可通行区</li>
+          <li><span class="map-key" style="--map-color:#26384c"></span>围挡</li>
           <li><span class="map-key line" style="--map-color:#08678c"></span>实车轨迹</li>
-          <li><span class="map-key dash" style="--map-color:#7558a2"></span>计划路径</li>
-          <li><span class="map-key dot" style="--map-color:#18684c"></span>起点</li>
+          <li><span class="map-key dash" style="--map-color:#7558a2"></span>固定赛线</li>
+          <li><span class="map-key line" style="--map-color:#18684c"></span>计圈线</li>
+          <li><span class="map-key dot" style="--map-color:#18684c"></span>起停位</li>
           <li><span class="map-key dot" style="--map-color:#ac4e2c"></span>车位与朝向</li>
         </ul>
       </div>
@@ -255,7 +256,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
       </section>
     </div>
   </div>
-  <div id="lidarScanView">
+  <div id="lidarScanView" hidden>
   <div class="lidar-toolbar">
     <div class="row">
       <span id="lidarStatus" class="pill" role="status">等待扫描</span>
@@ -621,7 +622,7 @@ let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
 let lidarScan = null, lidarCourse = null, lidarForwardDeg = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
-let lidarUseCourseProtocol = true, lidarView = "scan", lidarMap = null, lidarMapRaster = null, lidarMapTimer = 0, lidarMapRequest = null;
+let lidarUseCourseProtocol = true, lidarView = "map", lidarMap = null, lidarMapRaster = null, lidarMapTimer = 0, lidarMapRequest = null;
 let lidarLapState = null, lidarLapCommand = null, lidarLapVersion = 0, lidarLapError = "";
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
@@ -1311,10 +1312,10 @@ function drawLidarMap(){
   if(!lidarMapRaster){
     ctx.fillStyle = "#52657a";
     ctx.textAlign = "center";
-    ctx.fillText("建图后在这里显示场地和实车轨迹", width/2, height/2);
+    ctx.fillText("等待已保存的场地地图", width/2, height/2);
     return;
   }
-  const {grid, planned, trace, start, pose} = lidarMap;
+  const {grid, line = [], gate, planned = [], trace = [], start, pose} = lidarMap;
   const [gx, gy] = grid.origin.map(value => value - grid.mm/2);
   const pad = 65, mapWidth = grid.width*grid.mm, mapHeight = grid.height*grid.mm;
   const spanX = mapWidth+2*pad, spanY = mapHeight+2*pad;
@@ -1375,9 +1376,18 @@ function drawLidarMap(){
     ctx.fillStyle = color; ctx.fill();
     ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.3; ctx.stroke();
   };
-  drawPath(planned, "#7558a2", [6,4]);
+  drawPath(line, "#7558a2", [6,4]);
+  drawPath(planned, "#a387c8", [3,2]);
   drawPath(trace, "#08678c", []);
   ctx.setLineDash([]);
+  if(gate){
+    const [gx, gy, yaw] = gate;
+    const dx = -Math.sin(yaw)*11, dy = -Math.cos(yaw)*11;
+    ctx.beginPath();
+    ctx.moveTo(x(gx)-dx, y(gy)-dy);
+    ctx.lineTo(x(gx)+dx, y(gy)+dy);
+    ctx.strokeStyle = "#18684c"; ctx.lineWidth = 3; ctx.stroke();
+  }
   point(start, "#18684c");
   const [px, py, yaw] = pose;
   ctx.beginPath(); ctx.moveTo(x(px), y(py));
@@ -1601,7 +1611,7 @@ async function pollLidarMap(){
     const status = lidarLapState?.status;
     const hasLap = status && status !== "idle" && status !== "unavailable";
     const current = hasLap ? Boolean(lidarLapState.run_id && lidarLapState.run_id === data.run?.benchmark?.run_id) : true;
-    const shown = current && data.grid ? data : null;
+    const shown = data.grid ? data : null;
     if(shown?.updated_ms !== lidarMap?.updated_ms || shown?.run?.benchmark?.run_id !== lidarMap?.run?.benchmark?.run_id){
       lidarMap = shown;
       lidarMapRaster = lidarMap ? rasterLidarMap(data.grid) : null;

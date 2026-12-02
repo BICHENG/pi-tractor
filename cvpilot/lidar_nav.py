@@ -16,15 +16,28 @@ import cv2
 import numpy as np
 
 from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, read_events
-from course_map import AXLE_TO_LIDAR, BODY_MM, CELL_MM, Map, Pose, Registration, arc_offsets, assemble, move, scan_points, yaw_delta
+from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Registration, arc_offsets,
+                        assemble, move, scan_points, yaw_delta)
 from course_speed import COUNTS_PER_MM, DEFAULT_CALIBRATION, FORWARD_COAST_MM, SpeedCalibration, curvature, stopping_distance
-from course_trial import OUTER_OFFSET_MM, TrialBlocked, fetch_scan, front_wall, outer_lane, stationary
+from course_trial import OUTER_OFFSET_MM, SCAN_DEADLINE_S, TrialBlocked, fetch_scan, front_wall, outer_lane, stationary
 from mapped_course import FORWARD_RATE, LIVE_CLEARANCE_MM, FieldRun, live_arc_clear, record
 
 
 DEFAULT_MAP = BENCHMARK_DIRECTORY.parent / "map.npz"
 START_RADIUS_MM = 150
 PREVIEW_MM = 180
+LOCAL_STEERS = (0, -.32, .32, -.65, .65, -1, 1)
+REJOIN_REVERSE_RATE = 650
+REJOIN_REVERSE_SWEEP_MM = 140
+REJOIN_REVERSE_CUTOFF_MM = 68
+REJOIN_REVERSE_COAST_MM = 33
+REJOIN_REVERSE_COMMAND_S = .60
+REJOIN_REVERSE_HISTORY_NS = 2_250_000_000
+REJOIN_REVERSE_STOPS_MM = range(60, 121, 10)
+
+
+class NoForwardArc(TrialBlocked):
+    pass
 
 
 def wall_steer(scan: dict, direction: int, radii: tuple[float, float]) -> float:
@@ -122,6 +135,7 @@ class Laps:
         self.previous = home
         self.turned = 0.0
         self.times: list[float] = []
+        self.recoveries = 0
         self.trace = [[home.x, home.y, home.yaw]]
 
     def along(self, pose: Pose) -> float:
@@ -178,7 +192,7 @@ class Preview:
                 "run": {"elapsed_ms": elapsed, "lap_ms": self.laps.times[-1] if self.laps.times else None,
                         "benchmark": self.benchmark,
                         "speed": self.speed, "peak_cnt_s": max(abs(p[2]) for p in self.speed),
-                        "stops": {"planned": 0, "protection": int(status == "blocked")},
+                        "stops": {"planned": self.laps.recoveries, "protection": int(status == "blocked")},
                         "last_stop": {"kind": "blocked", "reason": reason, "elapsed_ms": elapsed} if reason else None}}
         paths = (Path("/run/pi-tractor-lidar-map.json"), BENCHMARK_DIRECTORY.parent / "latest-map.json")
         for path in paths if status != "running" else paths[:1]:
@@ -226,7 +240,7 @@ class LiveForwardSpace:
                (nose+margin, half_width+margin), (rear-margin, half_width+margin))
     center = Pose(0, 0, 0)
 
-    def __init__(self, points: np.ndarray, recent=()):
+    def __init__(self, points: np.ndarray, recent=(), *, observed_only=False):
         self.points = points
         free, occupied = assemble([(0, 0, 0, points)], self.origin, self.shape)
         if recent:
@@ -235,8 +249,9 @@ class LiveForwardSpace:
                                              self.origin, self.shape)
             occupied |= old_occupied & (free == 0)
             free |= old_free
-            for pose, _ in recent:
-                cv2.fillConvexPoly(free, self.polygon(pose), 1)
+            if not observed_only:
+                for pose, _ in recent:
+                    cv2.fillConvexPoly(free, self.polygon(pose), 1)
         current_body = np.zeros(self.shape, np.uint8)
         cv2.fillConvexPoly(current_body, self.polygon(self.center), 1)
         self.blocked = ((free == 0) | (occupied != 0)) & (current_body == 0)
@@ -263,6 +278,113 @@ class LiveForwardSpace:
                 and live_arc_clear(points, length, steer, radii, margin=self.margin))
 
 
+def relative_views(reference, rows, since, before):
+    x, y, angle = reference.x, reference.y, reference.yaw
+    c, s = math.cos(angle), math.sin(angle)
+    return [(Pose(c*(p.x-x)+s*(p.y-y), -s*(p.x-x)+c*(p.y-y), yaw_delta(p.yaw, angle)), cloud)
+            for stamp, p, cloud in rows if since <= stamp < before]
+
+
+def rejoin_steer(space, desired, travel, radii, stops=(0,), *, max_curvature=math.inf):
+    choices = sorted(dict.fromkeys((desired, *LOCAL_STEERS)), key=lambda steer: abs(steer - desired))
+    return next((steer for steer in choices
+                 if curvature(steer, radii) <= max_curvature and
+                 all(space.clear(travel, steer, radii, start=Pose(-distance, 0, 0)) for distance in stops)), None)
+
+
+def plan_rejoin(points, recent, desired, travel, radii, *, max_curvature=math.inf):
+    space = LiveForwardSpace(points, recent, observed_only=True)
+    steer = rejoin_steer(space, desired, travel, radii, max_curvature=max_curvature)
+    if steer is not None:
+        return steer, False
+    if space.clear(-REJOIN_REVERSE_SWEEP_MM, 0, REVERSE_RADII):
+        steer = rejoin_steer(space, desired, travel, radii, REJOIN_REVERSE_STOPS_MM, max_curvature=max_curvature)
+        if steer is not None:
+            return steer, True
+    return None
+
+
+def recovery_stamp(runner):
+    stamp = runner.scan.get("scan_monotonic_ns")
+    if not stamp:
+        raise TrialBlocked("The recovery sweep has no decode timestamp")
+    return stamp
+
+
+def recover_lane(runner, history, direction, travel, deadline, emit, *, max_curvature=math.inf):
+    runner.halt(hold_steering=True)
+    points, state = runner.settle(require_clear=False)
+    if runner.registration_error_mm > 25:
+        raise TrialBlocked("The parked pose cannot verify a recovery route")
+    expires = min(deadline, time.monotonic() + REJOIN_REVERSE_COMMAND_S)
+    since = round(expires * 1_000_000_000) - REJOIN_REVERSE_HISTORY_NS
+    stamp = recovery_stamp(runner)
+    recent = relative_views(runner.pose, history, since, stamp)
+    desired = wall_steer(runner.scan, direction, runner.radii)
+    plan = plan_rejoin(points, recent, desired, travel, runner.radii, max_curvature=max_curvature)
+    if plan is None:
+        raise TrialBlocked("Recent LiDAR coverage does not verify a recovery route")
+    steer, reverse = plan
+    valid = stamp / 1_000_000_000 + SCAN_DEADLINE_S
+    if not reverse:
+        return steer, points, state, valid
+
+    origin = state["count"]
+    started = None
+    emit("reverse_plan", sweep_mm=REJOIN_REVERSE_SWEEP_MM, cutoff_mm=REJOIN_REVERSE_CUTOFF_MM,
+         exit_steer=steer, max_command_s=REJOIN_REVERSE_COMMAND_S)
+    try:
+        while time.monotonic() < min(expires, valid):
+            backed = (origin - state["count"]) / COUNTS_PER_MM
+            measured = state["measured_encoder_rate"]
+            if backed < -3 or not math.isfinite(measured) or measured > 50:
+                raise TrialBlocked("The encoder did not follow the recovery direction")
+            remaining = REJOIN_REVERSE_SWEEP_MM - backed
+            braking = stopping_distance(max(REJOIN_REVERSE_RATE, abs(measured)), coast=REJOIN_REVERSE_COAST_MM)
+            if backed >= REJOIN_REVERSE_CUTOFF_MM or remaining < braking:
+                break
+            recent = relative_views(runner.pose, history, since, recovery_stamp(runner))
+            if (runner.registration_error_mm > 25 or
+                    not LiveForwardSpace(points, recent, observed_only=True).clear(-remaining, 0, REVERSE_RADII)):
+                raise TrialBlocked("LiDAR could not verify the remaining reverse sweep")
+            if time.monotonic() >= min(expires, valid):
+                break
+            if started is None:
+                started = time.monotonic()
+            runner.drive(0, -REJOIN_REVERSE_RATE, min(expires, valid))
+            result = runner.next_scan(expires, require_clear=False)
+            if result is None:
+                break
+            points, state, valid = result
+    finally:
+        zero_requested = time.monotonic()
+        runner.halt()
+    if started is None:
+        raise TrialBlocked("The reverse plan expired before driving")
+    while time.monotonic() < started + 1:
+        state = runner.state()
+        stopped_at = time.monotonic()
+        if stationary(state) and stopped_at <= started + 1:
+            break
+        time.sleep(.01)
+    else:
+        raise TrialBlocked("The reverse did not stop within one second")
+
+    points, state = runner.settle(require_clear=False)
+    backed = (origin - state["count"]) / COUNTS_PER_MM
+    emit("reverse_stopped", travel_mm=round(backed, 1), command_s=round(min(expires, zero_requested) - started, 3),
+         stopped_s=round(stopped_at - started, 3))
+    if not REJOIN_REVERSE_STOPS_MM.start <= backed <= REJOIN_REVERSE_STOPS_MM[-1] or runner.registration_error_mm > 25:
+        raise TrialBlocked("The reverse stopped outside the verified rejoin range")
+    stamp = recovery_stamp(runner)
+    recent = relative_views(runner.pose, history, stamp - REJOIN_REVERSE_HISTORY_NS, stamp)
+    steer = rejoin_steer(LiveForwardSpace(points, recent, observed_only=True), steer, travel, runner.radii,
+                         max_curvature=max_curvature)
+    if steer is None:
+        raise TrialBlocked("The new LiDAR sweep does not verify the forward exit")
+    return steer, points, state, stamp / 1_000_000_000 + SCAN_DEADLINE_S
+
+
 def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_until: float,
                 calibration: SpeedCalibration | None, *, slow: bool = False,
                 forward_rate: int = FORWARD_RATE, recent=(), lateral_error_mm=math.inf,
@@ -284,14 +406,14 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
     if calibration is not None:
         braking, curvature_limit = calibration.current_limits(measured, target)
         if abs(measured) > 1000 and not clear(braking, runner.previous_steer):
-            raise TrialBlocked("The current speed has no verified braking arc")
+            raise NoForwardArc("The current speed has no verified braking arc")
     requested_bend = curvature(desired, runner.radii)
     bounded = desired
     has_high_band = calibration is not None and calibration.bands[-1].target > 1000
     if has_high_band and requested_bend > curvature_limit:
         radius = runner.radii[0 if desired < 0 else 1]
         bounded = math.copysign(math.nextafter(curvature_limit * radius, 0), desired)
-    choices = sorted(dict.fromkeys((desired, bounded, 0, -.32, .32, -.65, .65, -1, 1)),
+    choices = sorted(dict.fromkeys((desired, bounded, *LOCAL_STEERS)),
                      key=lambda steer: abs(steer - desired))
     arcs = ((steer, travel) for travel in dict.fromkeys((max(braking, PREVIEW_MM), braking)) for steer in choices)
     for steer, travel in arcs:
@@ -316,7 +438,7 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
             else:
                 continue
         return steer, rate, travel
-    raise TrialBlocked("No forward arc with verified braking clearance")
+    raise NoForwardArc("No forward arc with verified braking clearance")
 
 
 def drive_laps(args, benchmark: CourseBenchmark) -> int:
@@ -366,6 +488,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     views = []
     last_view = home
     recent_scans = deque(maxlen=5)
+    path_scans = deque(maxlen=24)
+    recovery_used = False
     relative_pose = Pose(0, 0, 0)
     last_count = initial["count"]
     try:
@@ -394,6 +518,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                     laps.times.append(duration)
                     laps.turned -= math.tau
                     last_crossing = crossing_ns
+                    recovery_used = False
                     benchmark.emit("lap", lap=len(laps.times), lap_ms=duration, crossing_monotonic_ns=crossing_ns)
                     if len(laps.times) == laps.target:
                         status, reason = "lap_completed", None
@@ -419,20 +544,46 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                 stop_approach = math.hypot(pose.x - home.x, pose.y - home.y) < calibration.bands[-1].preview + 150
                 slow |= len(laps.times) == laps.target - 1 and laps.turned > 5 and stop_approach
             started = time.monotonic_ns()
-            x, y, angle = relative_pose.x, relative_pose.y, relative_pose.yaw
-            c, s = math.cos(angle), math.sin(angle)
-            recent = [(Pose(c*(p.x-x)+s*(p.y-y), -s*(p.x-x)+c*(p.y-y), yaw_delta(p.yaw, angle)), cloud)
-                      for ts, p, cloud in recent_scans if 0 < stamp - ts <= 1_200_000_000]
+            recent = relative_views(relative_pose, recent_scans, stamp - 1_200_000_000, stamp)
             if not recent_scans or stamp - recent_scans[-1][0] >= 185_000_000:
                 recent_scans.append((stamp, relative_pose, points))
-            steer, rate, travel = local_drive(runner, points, desired, state, valid, calibration, slow=slow,
-                                             forward_rate=args.speed, recent=recent,
-                                             lateral_error_mm=math.inf if lateral is None else lateral,
-                                             heading_error=math.inf if heading is None else math.radians(heading),
-                                             speed_ceiling=speed_ceiling)
-            benchmark.emit("planning_result", source="rolling", submitted_ns=started, desired_steer=desired,
+            if (args.benchmark == "rolling" and runner.scan.get("scan_monotonic_ns") and runner.registration_valid
+                    and runner.registration_error_mm <= 25):
+                path_scans.append((stamp, pose, points))
+            source = "rolling"
+            try:
+                steer, rate, travel = local_drive(runner, points, desired, state, valid, calibration, slow=slow,
+                                                 forward_rate=args.speed, recent=recent,
+                                                 lateral_error_mm=math.inf if lateral is None else lateral,
+                                                 heading_error=math.inf if heading is None else math.radians(heading),
+                                                 speed_ceiling=speed_ceiling)
+            except NoForwardArc:
+                if args.benchmark != "rolling" or recovery_used or last_crossing is None:
+                    raise
+                recovery_used = True
+                travel = PREVIEW_MM
+                rate = min(args.speed, FORWARD_RATE)
+                max_curvature = math.inf
+                if calibration is not None:
+                    band = calibration.bands[0]
+                    rate, travel, max_curvature = band.target, max(travel, band.stopping), band.curvature
+                steer, points, state, valid = recover_lane(runner, path_scans, laps.direction, travel, deadline,
+                                                          benchmark.emit, max_curvature=max_curvature)
+                if calibration is not None:
+                    calibration.check_chassis()
+                laps.recoveries += 1
+                pose = runner.pose
+                laps.observe(pose)
+                previous_ns = runner.scan["scan_monotonic_ns"]
+                relative_pose, last_count = Pose(0, 0, 0), state["count"]
+                recent_scans.clear()
+                path_scans.clear()
+                source = "recovery"
+            benchmark.emit("planning_result", source=source, submitted_ns=started, desired_steer=desired,
                            steer=steer, target_cnt_s=rate, travel_mm=travel)
             if time.monotonic() >= min(valid, deadline):
+                if source == "recovery":
+                    raise TrialBlocked("The forward rejoin sweep expired before driving")
                 continue
             runner.drive(steer, rate, min(valid, deadline))
             if last_crossing is None:
@@ -468,7 +619,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     if parked:
         slam.evidence.save(args.map, laps, runner.pose, status)
     report = benchmark.finish(status, parked=parked, laps=len(laps.times), reason=reason,
-                              stops={"planned": 0, "protection": int(status == "blocked")})
+                              stops={"planned": laps.recoveries, "protection": int(status == "blocked")})
     preview.benchmark.update(metrics=report["metrics"], recording_complete=report["recording_complete"])
     preview.publish(runner.pose, state, status, reason=reason)
     record("result", status=status, parked=parked, laps=len(laps.times), reason=reason,

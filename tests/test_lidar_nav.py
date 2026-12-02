@@ -17,7 +17,7 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move
+    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move, scan_points
     from course_route import CourseGate, CourseRoute
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
@@ -74,6 +74,20 @@ class LidarNavigationTest(unittest.TestCase):
 
         with self.assertRaises(TrialBlocked):
             get_plan(self.grid, self.pose, goals, TURN_RADII, points)
+
+    def test_shoulder_ramp_removes_inner_returns_and_keeps_an_isolated_obstacle(self):
+        plateau = [(34035, 145), (33952, 146), (33869, 148), (33786, 144)]
+        body = [(33537, 63), (33453, 54), (33370, 53), (33287, 54)]
+        for middle, kept in (([(33703, 119), (33620, 89)], {144}), ([(33695, 108)], {108, 144})):
+            with self.subTest(middle=middle):
+                points = scan_points({"points": plateau + middle + body, "course": {"forward_deg": 90.9}})
+                distances = {round(distance) for distance in np.linalg.norm(points, axis=1)}
+                self.assertTrue(kept <= distances, distances)
+                self.assertTrue({119, 89}.isdisjoint(distances), distances)
+
+    def test_chassis_return_filter_preserves_points_beyond_the_body(self):
+        points = scan_points({"points": [(32490, 170), (32490, 150)], "course": {"forward_deg": 90.9}})
+        self.assertEqual([round(distance) for distance in np.linalg.norm(points, axis=1)], [170])
 
     def test_clear_straight_can_use_far_goal(self):
         points = np.array([(800, 500)])

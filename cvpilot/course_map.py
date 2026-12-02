@@ -283,4 +283,5 @@ class Registration:
             return None
         if abs(yaw_delta(yaw, guess.yaw)) > math.radians(10):
             return None
-        return Pose(x - AXLE_TO_LIDAR*math.cos(yaw), y - AXLE_TO_LIDAR*math.sin(yaw), yaw), error
+        # The lattice expands many poses from this result. Keep its scalar math on the Python float path.
+        return Pose(float(x) - AXLE_TO_LIDAR*math.cos(yaw), float(y) - AXLE_TO_LIDAR*math.sin(yaw), yaw), error

@@ -553,22 +553,28 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
 
         # A single path through multiple gates can be verified without searching again at every crossing pose.
         for last in range(through - 1, first_gate - 1, -1):
-            path, _ = plan(grid, pose, GatePassage(gates[last], grid, radii), radii=radii,
-                           step_mm=52, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
-                           clearance_cost=cost, deadline=min(deadline, time.monotonic() + 1.0))
-            if not path:
-                continue
-            crossing, entry = first_gate, pose
-            for step in path:
-                intervals = math.ceil(step.travel / ARC_SAMPLE_MM)
-                for distance in np.linspace(0, step.travel, intervals + 1)[1:]:
-                    if crossing <= last and gates[crossing].contains(move(entry, float(distance), step.steer, radii)):
-                        crossing += 1
-                entry = step.end
-            if crossing == last + 1 and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
-                target = Waypoint(entry.x, entry.y, entry.yaw, radius=26)
-                corner = bool(abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4)
-                return CourseWindow(pose, first_gate, crossing, target, corner, tuple(path))
+            gate = gates[last]
+            distance = math.hypot(gate.pose.x - pose.x, gate.pose.y - pose.y)
+            next_gate_only = last == first_gate
+            spacings = (100, 52) if next_gate_only and distance >= 400 else (52,)
+            budget = 2.0 if next_gate_only else 1.0
+            for spacing in spacings:
+                path, _ = plan(grid, pose, GatePassage(gate, grid, radii), radii=radii,
+                               step_mm=spacing, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
+                               clearance_cost=cost, deadline=min(deadline, time.monotonic() + budget))
+                if not path:
+                    continue
+                crossing, entry = first_gate, pose
+                for step in path:
+                    intervals = math.ceil(step.travel / ARC_SAMPLE_MM)
+                    for travel in np.linspace(0, step.travel, intervals + 1)[1:]:
+                        if crossing <= last and gates[crossing].contains(move(entry, float(travel), step.steer, radii)):
+                            crossing += 1
+                    entry = step.end
+                if crossing == last + 1 and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
+                    target = Waypoint(entry.x, entry.y, entry.yaw, radius=26)
+                    corner = bool(abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4)
+                    return CourseWindow(pose, first_gate, crossing, target, corner, tuple(path))
     target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points, deadline=deadline)
     observed = map_points(points, pose)
     next_gate = first_gate + 1

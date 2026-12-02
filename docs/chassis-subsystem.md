@@ -143,7 +143,7 @@ http://<板子IP>:8766/
 
 对照调速时，用 `--benchmark fixed --speed 530 --line open-line.npz` 沿拟合线测基准。候选用 `--benchmark rolling --reference <基准运行目录> --speed-calibration <候选调速表>`，从基准归档载入同一份起始地图和赛线。比较运行目录分别保留自己的输出地图。两次运行省略 `--execute` 时只做起步预检。
 
-使用 `python3 /root/cvpilot/course_benchmark.py <基准运行目录> --compare <候选运行目录>` 比较圈时。附加 `--promote <使用中的调速表>` 时，程序在同车同图同线的连续三圈实测中验证加速收益，核对每档的实际编码器速度，再更新调速表。已有调速表时，用该版本的实测作基准，旧表在同目录保存为 `.previous`。
+使用 `python3 /root/cvpilot/course_benchmark.py <基准运行目录> --compare <候选运行目录>` 比较圈时。附加 `--promote <使用中的调速表>` 时，程序在同车同图同线的连续三圈实测中验证加速收益，核对首次使用和本次改动的速度档，再更新调速表。已有调速表时，用正在使用的版本作基准，旧表在同目录保存为 `.previous`。
 
 报告按每圈起止时刻的编码器计数计算 `lap_average_cnt_s`。超过 3000 cnt/s 的档位只供使用拟合赛线的实测调速表，仍需满足底盘限值和可验证的制动距离。
 

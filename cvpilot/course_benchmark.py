@@ -384,28 +384,34 @@ def promote_profile(baseline: Path, candidate: Path, destination: Path) -> dict:
     if (sha256(content).hexdigest() != result.get("speed_calibration_sha256")
             or profile["chassis_sha256"] != result.get("chassis_sha256")):
         raise ValueError("The candidate has no matching archived speed calibration")
+    current = destination.read_bytes() if destination.exists() else None
+    if current is not None and current != content and sha256(current).hexdigest() != reference.get("speed_calibration_sha256"):
+        decision["reason"] = "The reference did not use the current profile"
+        return decision
+    if current is None and reference.get("mode") != "fixed":
+        decision["reason"] = "The first profile needs a fixed-speed field reference"
+        return decision
+
     bands = sorted({row["target_cnt_s"] for row in profile["bands"]})
     trace = candidate / "trace.jsonl"
     if line and bands:
+        inherited = ({row["target_cnt_s"]: row for row in json.loads(current)["bands"]}
+                     if current is not None and sha256(current).hexdigest() == reference.get("speed_calibration_sha256")
+                     else {})
+        required = {row["target_cnt_s"] for row in profile["bands"] if inherited.get(row["target_cnt_s"]) != row}
         used = measured_fitted_bands(trace, bands)
-        decision["unverified_speed_bands"] = sorted(set(bands) - used)
+        decision["unverified_speed_bands"] = sorted(required - used)
+        verified = bool(used) and required <= used
     else:
         used = {row["target_cnt_s"] for row in read_events(trace)
                 if row["event"] == "command" and row["accepted"] and row["target_cnt_s"] > 0}
-    if not bands or set(bands) != used:
-        decision["reason"] = ("The field run did not verify measured wheel speed near every fitted speed band"
+        verified = set(bands) == used
+    if not bands or not verified:
+        decision["reason"] = ("The field run did not verify measured wheel speed for the changed fitted speed bands"
                               if line else "The field run must exercise each proposed band")
         return decision
-    if destination.exists():
-        current = destination.read_bytes()
-        if current != content:
-            if reference.get("speed_calibration_sha256") != sha256(current).hexdigest():
-                decision["reason"] = "The reference did not use the current profile"
-                return decision
-            write_profile(destination.with_name(destination.name + ".previous"), current)
-    elif reference.get("mode") != "fixed":
-        decision["reason"] = "The first profile needs a fixed-speed field reference"
-        return decision
+    if current is not None and current != content:
+        write_profile(destination.with_name(destination.name + ".previous"), current)
     write_profile(destination, content)
     decision["promoted"] = True
     return decision

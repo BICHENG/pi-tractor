@@ -193,6 +193,25 @@ class CourseBenchmarkTest(unittest.TestCase):
             self.assertTrue(promote_profile(fixed, rolling, active)["promoted"])
             self.assertEqual(active.read_bytes(), profile)
 
+            previous = dict(reference, mode="rolling", speed_calibration_sha256=sha256(profile).hexdigest())
+            (fixed / "summary.json").write_text(json.dumps(previous))
+            faster = json.loads(profile)
+            faster["bands"].append({"target_cnt_s": 3300})
+            content = json.dumps(faster).encode()
+            (rolling / "speed-calibration.json").write_bytes(content)
+            (rolling / "summary.json").write_text(json.dumps(dict(candidate, speed_calibration_sha256=sha256(content).hexdigest())))
+            rows = [{"event": "command", "target_cnt_s": 3300, "accepted": True},
+                    {"event": "scan", "pose": [0, 0, 0],
+                     "chassis": {"measured_encoder_rate": 2500, "target_encoder_rate": 3300}}]
+            (rolling / "trace.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            self.assertEqual(promote_profile(fixed, rolling, active)["unverified_speed_bands"], [3300])
+            self.assertEqual(active.read_bytes(), profile)
+            rows[-1]["chassis"]["measured_encoder_rate"] = 3050
+            (rolling / "trace.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            self.assertTrue(promote_profile(fixed, rolling, active)["promoted"])
+            self.assertEqual(active.read_bytes(), content)
+            self.assertEqual(active.with_name(active.name + ".previous").read_bytes(), profile)
+
 
 if __name__ == "__main__":
     unittest.main()

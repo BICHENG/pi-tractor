@@ -22,7 +22,7 @@ from typing import Callable, Sequence
 import cv2
 import numpy as np
 
-from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
+from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
                         assemble, move, plan, scan_points, yaw_delta)
 from course_route import CourseGate, CourseRoute
 from course_speed import DEFAULT_CALIBRATION, SpeedCalibration
@@ -542,6 +542,32 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
                        points: np.ndarray, deadline: float, *, gate_count: int) -> CourseWindow:
     if time.monotonic() >= deadline:
         raise TrialBlocked("The route planning deadline expired")
+    through = min(len(gates), first_gate + gate_count, first_gate + STARTING_GATES)
+    if through > first_gate + 1:
+        cost = clearance_cost(grid)
+
+        @cache
+        def first_step(travel: float, steer: float) -> bool:
+            return forward_sweep(grid, pose, radii, points, travel, steer)
+
+        # A single path through multiple gates can be verified without searching again at every crossing pose.
+        for last in range(through - 1, first_gate, -1):
+            path, _ = plan(grid, pose, GatePassage(gates[last], grid, radii), radii=radii,
+                           step_mm=52, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
+                           clearance_cost=cost, deadline=min(deadline, time.monotonic() + 1.0))
+            if not path:
+                continue
+            crossing, entry = first_gate, pose
+            for step in path:
+                intervals = math.ceil(step.travel / ARC_SAMPLE_MM)
+                for distance in np.linspace(0, step.travel, intervals + 1)[1:]:
+                    if crossing <= last and gates[crossing].contains(move(entry, float(distance), step.steer, radii)):
+                        crossing += 1
+                entry = step.end
+            if crossing == last + 1 and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
+                target = Waypoint(entry.x, entry.y, entry.yaw, radius=26)
+                return CourseWindow(pose, first_gate, crossing, target,
+                                    abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4, tuple(path))
     target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points, deadline=deadline)
     observed = map_points(points, pose)
     next_gate = first_gate + 1

@@ -258,6 +258,13 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertEqual(crossed, [1, 2, 3])
         runner.halt.assert_called_once()
 
+    def test_a_route_to_a_later_gate_cannot_skip_the_first_gate(self):
+        gates = (CourseGate(Pose(250, 1700, 0)), CourseGate(Pose(540, 0, 0), finish=True))
+        with patch("lidar_nav.plan_course_gate", side_effect=TrialBlocked("First gate is unreachable")):
+            with self.assertRaisesRegex(TrialBlocked, "First gate is unreachable"):
+                plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
+                                   time.monotonic() + 2, gate_count=2)
+
     def test_rolling_path_joins_while_driving_or_stops_within_its_checked_prefix(self):
         gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)), CourseGate(Pose(840, 0, 0), finish=True))
         scan = np.empty((0, 2))

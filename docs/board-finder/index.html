@@ -35,6 +35,10 @@
   :focus-visible { outline: 3px solid #297955; outline-offset: 3px; }
   .help, .meta { font-size: .875rem; color: #52665a; }
   .help { margin-top: .7rem; }
+  .panel > .actions { margin-top: 0; }
+  #network { margin-top: 1rem; }
+  #network summary { cursor: pointer; color: #42584c; font-size: .875rem; }
+  #network label { margin-top: .7rem; }
   #status { margin-block: 1.4rem .65rem; overflow-wrap: anywhere; }
   #status[data-error] { color: #8f301e; }
   progress { width: 100%; accent-color: #176743; }
@@ -55,17 +59,20 @@
 </header>
 <main>
   <h1>局域网找板子</h1>
-  <p class="lede">让电脑和板子连到同一个局域网。用新版 Chrome 或 Edge 搜索，浏览器询问时允许访问本地网络。</p>
-  <p><a href="./Find-PiTractor.html">当前场地免填地址找车</a></p>
+  <p class="lede">电脑和车辆连到同一个 Wi‑Fi，点「找车」。</p>
   <form class="panel" id="finder">
-    <label>电脑或板子的 IPv4 地址，也可填网段
-      <input id="range" placeholder="192.168.1.10 或 192.168.1.0/24" maxlength="18" autocomplete="off" spellcheck="false" aria-describedby="range-help status" required>
-    </label>
-    <p class="help" id="range-help">填单个 IP 时，优先查该地址，搜索范围为它所在的 /24 网段。只查一个地址时加 /32。</p>
     <div class="actions">
-      <button type="submit" id="search">开始搜索</button>
+      <button type="submit" id="search">找车</button>
       <button type="button" id="stop" hidden>停止</button>
     </div>
+    <details id="network">
+      <summary>换了场地？指定网段</summary>
+      <label>电脑或板子的 IPv4 地址，也可填网段
+        <input id="range" placeholder="192.168.1.10 或 192.168.1.0/24" maxlength="18" autocomplete="off" spellcheck="false" aria-describedby="range-help status">
+      </label>
+      <p class="help" id="range-help">单个 IP 会优先查询该地址，再搜索它所在的 /24。只查一个地址时加 /32。</p>
+    </details>
+    <p id="permission-guide" class="help" hidden>没有弹窗时，在 Chrome 地址栏左侧打开「网站设置」，将「本地网络」设为「允许」，再点「找车」。</p>
   </form>
   <p id="status" role="status"></p>
   <progress id="progress" aria-label="搜索进度" hidden></progress>
@@ -77,6 +84,7 @@
 <script>
   const workers = 32;
   const probeTimeout = 1200;
+  const venueAddress = '10.10.10.134';
   const form = document.querySelector('#finder');
   const range = document.querySelector('#range');
   const search = document.querySelector('#search');
@@ -85,7 +93,8 @@
   const progress = document.querySelector('#progress');
   const results = document.querySelector('#results');
   const devices = document.querySelector('#devices');
-  const permissionHelp = '在地址栏的网站设置里允许访问本地网络，再搜索。';
+  const network = document.querySelector('#network');
+  const permissionGuide = document.querySelector('#permission-guide');
   let scan;
 
   function targets(value) {
@@ -123,22 +132,14 @@
     return null;
   }
 
-  async function discover(ip, signal, permission = null) {
-    const deadline = new AbortController();
-    let timer;
-    function setDeadline() {
-      clearTimeout(timer);
-      timer = setTimeout(() => deadline.abort(), permission?.state === 'prompt' ? 40_000 : probeTimeout);
-    }
-    setDeadline();
-    permission?.addEventListener('change', setDeadline, { once: true });
+  async function discover(ip, signal, timeout) {
     try {
       const response = await fetch(`http://${ip}:8766/discover`, {
         cache: 'no-store',
         credentials: 'omit',
         redirect: 'error',
         targetAddressSpace: 'local',
-        signal: AbortSignal.any([signal, deadline.signal]),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
       });
       if (!response.ok || !response.headers.get('content-type')?.startsWith('application/json')) return null;
       const identity = await response.json();
@@ -146,9 +147,6 @@
       return { ip, hostname: identity.hostname.trim().slice(0, 253) };
     } catch {
       return null;
-    } finally {
-      clearTimeout(timer);
-      permission?.removeEventListener('change', setDeadline);
     }
   }
 
@@ -177,13 +175,15 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (scan) return;
-    const addresses = targets(range.value.trim());
+    const addresses = targets(range.value.trim() || venueAddress);
+    permissionGuide.hidden = true;
     results.hidden = true;
     devices.replaceChildren();
     delete status.dataset.error;
     range.removeAttribute('aria-invalid');
     if (addresses.length === 0) {
       range.setAttribute('aria-invalid', 'true');
+      network.open = true;
       range.focus();
       status.dataset.error = '';
       status.textContent = '请输入局域网 IPv4 地址，或 /24 至 /32 的局域网网段。';
@@ -198,7 +198,6 @@
     progress.max = addresses.length;
     progress.value = 0;
     progress.hidden = false;
-    let next = 0;
     let found = 0;
 
     function report(board) {
@@ -212,31 +211,50 @@
 
     try {
       const permission = await localPermission();
-      if (permission?.state === 'prompt' && !signal.aborted) {
-        status.textContent = '浏览器询问时允许访问本地网络。';
-        report(await discover(addresses[next++], signal, permission));
-      }
-      if (permission?.state === 'denied' && !signal.aborted) {
+      if (permission?.state === 'denied') {
         status.dataset.error = '';
-        status.textContent = permissionHelp;
+        status.textContent = 'Chrome 的本地网络权限已阻止搜索。';
+        permissionGuide.hidden = false;
         return;
       }
+      permissionGuide.hidden = permission?.state !== 'prompt';
       status.textContent = '正在搜索局域网…';
-      async function searchAddresses() {
-        while (!signal.aborted && permission?.state !== 'denied' && next < addresses.length) {
-          report(await discover(addresses[next++], signal));
+
+      async function searchAddresses(list, retry) {
+        let next = 0;
+        async function worker() {
+          while (!signal.aborted && permission?.state !== 'denied' && next < list.length) {
+            const ip = list[next++];
+            const waiting = permission?.state === 'prompt';
+            const board = await discover(ip, signal, waiting ? 2600 : probeTimeout);
+            if (!board && waiting) retry?.push(ip);
+            report(board);
+          }
         }
+        await Promise.all(Array.from({ length: Math.min(workers, list.length) }, worker));
       }
-      await Promise.all(Array.from({ length: Math.min(workers, addresses.length - next) }, searchAddresses));
+
+      const unchecked = [];
+      await searchAddresses(addresses, unchecked);
+      if (permission?.state === 'granted' && unchecked.length && !signal.aborted) {
+        permissionGuide.hidden = true;
+        progress.max = unchecked.length;
+        progress.value = 0;
+        await searchAddresses(unchecked);
+      }
       if (signal.aborted) {
         status.textContent = `已停止搜索，找到 ${found} 台板子。`;
       } else if (permission?.state === 'denied') {
         status.dataset.error = '';
-        status.textContent = permissionHelp;
+        status.textContent = 'Chrome 的本地网络权限已阻止搜索。';
+        permissionGuide.hidden = false;
+      } else if (found) {
+        status.textContent = `找到 ${found} 台板子。`;
+      } else if (permission?.state === 'prompt') {
+        status.textContent = '本次搜索没有取得本地网络权限。';
+        permissionGuide.hidden = false;
       } else {
-        status.textContent = found
-          ? `找到 ${found} 台板子。`
-          : '没找到板子。确认两台设备已接入同一局域网，板子已启动 Pi Tractor，浏览器已允许访问本地网络。';
+        status.textContent = '没有找到已开机的板子。请确认电脑和车辆连在同一个 Wi‑Fi。';
       }
     } finally {
       scan = null;

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 import math
+from typing import Protocol
 
 import cv2
 import numpy as np
@@ -50,6 +51,12 @@ class Primitive:
     end: Pose
     travel: float
     steer: float
+
+
+class Goal(Protocol):
+    def allows(self, pose: Pose) -> bool: ...
+    def reached(self, pose: Pose) -> bool: ...
+    def distance(self, pose: Pose) -> float: ...
 
 
 @dataclass(frozen=True)
@@ -120,7 +127,7 @@ class Map:
         x, y, angle = self.index(pose)
         return 0 <= x < self.w and 0 <= y < self.h and not self.blocked[angle, y, x]
 
-    def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Passage,
+    def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Goal,
                   radii=TURN_RADII) -> bool:
         intervals = max(1, math.ceil(abs(travel) / ARC_SAMPLE_MM))
         for i in range(1, intervals + 1):
@@ -151,9 +158,9 @@ def assemble(views, origin: tuple[float, float], shape: tuple[int, int]) -> tupl
     return cv2.morphologyEx(free, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)), occupied
 
 
-def plan(grid: Map, start: Pose, passage: Passage, *, reverse_mm: int = 0,
+def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
          step_mm: int = 80, radii=TURN_RADII, reverse_radii=REVERSE_RADII,
-         max_nodes: int = 16000) -> tuple[list[Primitive], int]:
+         max_nodes: int = 16000, heuristic_weight: float = 1.18) -> tuple[list[Primitive], int]:
     """Search full swept routes. Only the first primitive may reverse."""
     if not grid.clear(start):
         return [], 0
@@ -173,7 +180,7 @@ def plan(grid: Map, start: Pose, passage: Passage, *, reverse_mm: int = 0,
             return
         best[key] = cost
         nodes.append((pose, parent, action, cost))
-        heappush(pending, (cost + 1.18 * passage.distance(pose), next(sequence), len(nodes)-1, reversed_))
+        heappush(pending, (cost + heuristic_weight * passage.distance(pose), next(sequence), len(nodes)-1, reversed_))
 
     push(start, -1, None, 0.0, False)
     expanded = 0
@@ -209,6 +216,16 @@ def scan_points(scan: dict, rate: float = 0, steer: float = 0, radii=TURN_RADII)
     # Repeatable right- and left-rear returns from the chassis within the near field.
     self_return = ((x < -70) & (np.abs(y) < 142) & (rays[:, 1] < 205))
     self_return |= (x < 0) & (np.abs(y) < 90) & (rays[:, 1] < 125)
+    if len(rays) >= 7:
+        # The scanner sees the body on both rear shoulders. At an edge, one or two
+        # rays can blend the repeatable 60 mm return with the scene behind it.
+        angles, distance = rays.T
+        for low, high, side in ((20050, 20290, 1), (33540, 33750, -1)):
+            inside = (angles >= low) & (angles <= high)
+            nearer = np.minimum.reduce([np.roll(distance, side*i) for i in (1, 2, 3)])
+            farther = np.maximum.reduce([np.roll(distance, -side*i) for i in (1, 2, 3)])
+            self_return |= (inside & (nearer >= 42) & (nearer <= 82) & (farther >= 155)
+                            & (distance > nearer + 8) & (distance < np.minimum(152, farther - 14)))
     valid &= ~self_return
     if rate:
         travel = np.linspace(-rate / scan["hz"], 0, len(points))
@@ -229,7 +246,8 @@ class Registration:
         self.surface = grid.surface_points()
         if len(self.surface) < 80:
             raise ValueError("The map has too few registered returns")
-        self.tree = cv2.flann_Index(self.surface, {"algorithm": 1, "trees": 4})
+        # FLANN_INDEX_KDTREE_SINGLE gives exact nearest neighbours for this small 2D map.
+        self.tree = cv2.flann_Index(self.surface, {"algorithm": 4, "leaf_max_size": 12})
 
     def locate(self, points: np.ndarray, guess: Pose) -> tuple[Pose, float] | None:
         ranges = np.linalg.norm(points, axis=1)

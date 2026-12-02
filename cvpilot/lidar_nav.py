@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""Map the track and navigate a lap from the board's LiDAR scans."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from itertools import count
+import json
+import math
+import os
+from pathlib import Path
+from threading import Event, Thread
+import time
+
+import cv2
+import numpy as np
+
+from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
+                        assemble, move, plan, scan_points, yaw_delta)
+from course_trial import TrialBlocked, fetch_scan, stationary
+from mapped_course import REVERSE_COMMAND_S, REVERSE_DISTANCE_MM, FieldRun, choose_path, live_arc_clear, record
+
+
+RECOVERY_MARGIN_MM = 8
+REVERSE_BRAKE_MM = 50
+REVERSE_LAP_SECONDS = 1.0
+
+
+@dataclass(frozen=True)
+class Waypoint:
+    x: float
+    y: float
+    yaw: float
+    radius: float = 85
+
+    def allows(self, pose: Pose) -> bool:
+        return True
+
+    def reached(self, pose: Pose) -> bool:
+        return (math.hypot(pose.x - self.x, pose.y - self.y) <= self.radius
+                and abs(yaw_delta(pose.yaw, self.yaw)) <= math.radians(23))
+
+    def distance(self, pose: Pose) -> float:
+        return math.hypot(pose.x - self.x, pose.y - self.y) + 155 * abs(yaw_delta(pose.yaw, self.yaw))
+
+    def has_clear_pose(self, grid: Map) -> bool:
+        extent = CELL_MM * int(self.radius // CELL_MM)
+        offsets = range(-extent, extent + 1, CELL_MM)
+        headings = (self.yaw, self.yaw - math.pi/12, self.yaw + math.pi/12)
+        return any(grid.clear(Pose(self.x+dx, self.y+dy, yaw))
+                   for dx in offsets for dy in offsets if math.hypot(dx, dy) <= self.radius
+                   for yaw in headings)
+
+
+@dataclass(frozen=True)
+class WaypointGroup:
+    waypoints: tuple[Waypoint, ...]
+
+    def allows(self, pose: Pose) -> bool:
+        return True
+
+    def reached(self, pose: Pose) -> bool:
+        return any(target.reached(pose) for target in self.waypoints)
+
+    def distance(self, pose: Pose) -> float:
+        return min(target.distance(pose) for target in self.waypoints)
+
+
+def longitudinal(pose, axis):
+    a, b = math.cos(axis), math.sin(axis)
+    return a * pose.x + b * pose.y, -b * pose.x + a * pose.y
+
+
+class CourseEvidence:
+    def __init__(self, evidence=None, origin=(-4000, -1600)):
+        self.values = np.zeros((281, 401), np.int8) if evidence is None else np.asarray(evidence, np.int8)
+        self.origin = tuple(int(value) for value in origin)
+
+    def observe(self, pose: Pose, scans: list[np.ndarray]) -> None:
+        cells, sums = [], []
+        for cloud in scans:
+            # The fender and cables account for returns in the rear near field.
+            r = np.linalg.norm(cloud, axis=1)
+            cloud = cloud[(r >= 155) & (r <= 3600)]
+            cells.append(np.floor(cloud / 16).astype(int))
+            sums.append(cloud)
+        cloud = np.vstack(sums)
+        if len(cloud) < 100:
+            raise TrialBlocked("Insufficient returns to update the course map")
+        cells = np.vstack(cells)
+        _, inverse, hits = np.unique(cells, axis=0, return_inverse=True, return_counts=True)
+        center = np.column_stack((np.bincount(inverse, cloud[:, 0]), np.bincount(inverse, cloud[:, 1]))) / hits[:, None]
+        points = center[hits >= 2]
+        free, occupied = assemble([(*pose.lidar(), points)], self.origin, self.values.shape)
+        moving_inside = (free != 0) & (occupied == 0)
+        seen = occupied != 0
+        self.values[moving_inside] = np.maximum(-12, self.values[moving_inside] - 2)
+        self.values[seen] = np.minimum(12, self.values[seen] + 5)
+        rear, nose, side = BODY_MM
+        corners = np.array([pose.project(x, y) for x, y in
+                            ((rear-16, -side-16), (nose+16, -side-16), (nose+16, side+16), (rear-16, side+16))])
+        footprint = np.zeros_like(free)
+        cv2.fillConvexPoly(footprint, np.rint((corners-self.origin)/CELL_MM).astype(np.int32), 1)
+        blind = (footprint != 0) & (self.values == 0)
+        self.values[blind] = -2
+
+    def grid(self, *, margin: float = 17) -> Map:
+        ys, xs = np.nonzero(self.values)
+        if not len(xs):
+            raise TrialBlocked("No mapped coverage")
+        a, b = max(0, int(xs.min()) - 17), min(self.values.shape[1], int(xs.max()) + 18)
+        c, d = max(0, int(ys.min()) - 17), min(self.values.shape[0], int(ys.max()) + 18)
+        evidence = self.values[c:d, a:b]
+        return Map(evidence < 0, evidence > 0,
+                   (self.origin[0]+a*CELL_MM, self.origin[1]+c*CELL_MM), margin=margin)
+
+    def save(self, path: Path, lap, pose: Pose, status: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".npz.tmp")
+        with tmp.open("wb") as stream:
+            np.savez_compressed(stream, evidence=self.values, origin=self.origin, resolution_mm=CELL_MM,
+                               initial=[lap.home.x, lap.home.y, lap.home.yaw], pose=[pose.x, pose.y, pose.yaw],
+                               axis=lap.axis, direction=lap.direction, turns=lap.turns, trace=lap.trace,
+                               reverse_seconds=lap.reverse_seconds, walls=np.asarray(lap.walls), status=status)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+
+
+class MapPreview:
+    live_path = Path("/run/pi-tractor-lidar-map.json")
+    saved_path = Path("/var/lib/pi-tractor/course/latest-map.json")
+
+    def __init__(self, evidence: CourseEvidence, lap):
+        self.lap = lap
+        self.grid = {}
+        self.path = []
+        self.status = "parked"
+        self.next_publish = 0.0
+        self.update_grid(evidence)
+
+    def update_grid(self, evidence: CourseEvidence) -> None:
+        iy, ix = np.nonzero(evidence.values)
+        x, y = max(0, int(ix.min()) - 2), max(0, int(iy.min()) - 2)
+        cells = np.sign(evidence.values[y:int(iy.max())+3, x:int(ix.max())+3])
+        data = cells.ravel()
+        boundaries = np.r_[0, np.flatnonzero(data[1:] != data[:-1])+1, len(data)]
+        runs = np.column_stack((data[boundaries[:-1]], np.diff(boundaries))).reshape(-1).tolist()
+        self.grid = {"width": int(cells.shape[1]), "height": int(cells.shape[0]), "mm": CELL_MM,
+                     "origin": [evidence.origin[0] + x*CELL_MM, evidence.origin[1] + y*CELL_MM],
+                     "runs": runs}
+
+    def set_path(self, start: Pose, path: list[Primitive], radii) -> None:
+        self.next_publish = 0.0
+        self.path = [[round(start.x, 1), round(start.y, 1)]]
+        for step in path:
+            model = REVERSE_RADII if step.travel < 0 else radii
+            for distance in np.linspace(0, step.travel, max(3, int(abs(step.travel) / 35) + 2))[1:]:
+                pose = move(start, float(distance), step.steer, model)
+                self.path.append([round(pose.x, 1), round(pose.y, 1)])
+            start = step.end
+
+    def publish(self, pose: Pose, *, checkpoint: bool = False) -> None:
+        now = time.monotonic()
+        if not checkpoint and now < self.next_publish:
+            return
+        self.next_publish = now + .25
+        sample = self.lap.trace[::max(1, math.ceil(len(self.lap.trace) / 1800))]
+        payload = {
+            "status": self.status, "updated_ms": time.time_ns() // 1_000_000,
+            "turns": self.lap.turns, "laps": int(self.status == "lap_completed"),
+            "grid": self.grid, "start": [float(self.lap.home.x), float(self.lap.home.y)],
+            "pose": [round(float(pose.x), 1), round(float(pose.y), 1), round(float(pose.yaw), 5)],
+            "trace": [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in sample],
+            "planned": self.path if self.status == "running" else [],
+        }
+        body = json.dumps(payload, separators=(",", ":"))
+        for path in (self.live_path, self.saved_path) if checkpoint else (self.live_path,):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}")
+                tmp.write_text(body, encoding="utf-8")
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
+
+class Lap:
+    def __init__(self, home: Pose, axis: float, direction: int):
+        self.home = home
+        self.axis = axis
+        self.direction = direction
+        self.turns = 0
+        self.reverse_seconds = 0.0
+        self.trace = [[home.x, home.y, home.yaw]]
+        self.walls = []
+        self.outer = None
+
+    @property
+    def heading(self) -> float:
+        return yaw_delta(self.axis + self.direction * (self.turns % 4) * math.pi / 2, 0)
+
+    def add(self, pose: Pose) -> None:
+        if math.hypot(self.trace[-1][0] - pose.x, self.trace[-1][1] - pose.y) >= 8:
+            self.trace.append([pose.x, pose.y, pose.yaw])
+
+    def done(self, pose: Pose) -> bool:
+        spent = sum(math.dist(a[:2], b[:2]) for a, b in zip(self.trace, self.trace[1:]))
+        front, side = longitudinal(Pose(pose.x-self.home.x, pose.y-self.home.y, pose.yaw), self.axis)
+        return (self.turns >= 4 and spent >= 2500 and 0 <= front <= 300 and abs(side) <= 260
+                and abs(yaw_delta(pose.yaw, self.home.yaw)) <= math.radians(25))
+
+    def note_corner(self, pose: Pose, course: dict) -> None:
+        if self.turns >= 4:
+            return
+        heading = self.heading
+        outgoing = heading + self.direction * math.pi / 2
+        outer_wall = course["right" if self.direction > 0 else "left"]
+        if outer_wall is None or abs(yaw_delta(pose.yaw, outgoing)) > math.radians(22):
+            return
+        wall_yaw = pose.yaw + math.radians(outer_wall["heading_deg"])
+        if abs(yaw_delta(wall_yaw, outgoing)) > math.radians(18):
+            return
+        for x, y, yaw in reversed(self.trace):
+            if abs(yaw_delta(yaw, heading)) <= math.radians(25):
+                displacement = Pose(pose.x-x, pose.y-y, pose.yaw)
+                if longitudinal(displacement, outgoing)[0] >= 180:
+                    self.turns += 1
+                    self.outer = None
+                    record("corner", count=self.turns, pose=[float(pose.x), float(pose.y), float(pose.yaw)])
+                return
+
+    def update_walls(self, pose: Pose, course: dict) -> None:
+        x, y, _ = pose.lidar()
+        lidar = Pose(x, y, pose.yaw)
+        self.walls.extend([(lidar.project(x0, y0), lidar.project(x1, y1)) for x0, y0, x1, y1 in course["segments"]])
+        self.walls = self.walls[-160:]
+
+    def candidates(self, pose: Pose, radii):
+        heading = self.heading
+        s, t = longitudinal(pose, heading)
+        a, b = math.cos(heading), math.sin(heading)
+
+        def waypoint(ds, dt, yaw=heading, radius=85):
+            return Waypoint(a * ds - b * dt, b * ds + a * dt, yaw, radius)
+
+        def project(p):
+            x, y = p
+            return a*x + b*y, -b*x + a*y
+
+        sides, fronts = [], []
+        segments = [(project(p), project(q)) for p, q in self.walls]
+        for (s0, t0), (s1, t1) in segments:
+            ds, dt = s1-s0, t1-t0
+            if abs(ds) >= 460 and abs(dt) < .25*abs(ds) and min(s0, s1)-180 <= s <= max(s0, s1)+130:
+                intercept = t0 + (s-s0)*dt/ds
+                if 170 < self.direction*(t - intercept) < 890:
+                    sides.append(intercept)
+        if sides:
+            side = min(sides, key=lambda value: abs(t-value))
+            self.outer = side if self.outer is None else .25*side + .75*self.outer
+        outer = self.outer if self.outer is not None else t-self.direction*335
+        for (s0, t0), (s1, t1) in segments:
+            ds, dt = s1-s0, t1-t0
+            if (abs(dt) >= 470 and abs(ds) < .27*abs(dt)
+                    and min(t0,t1)-105 <= t <= max(t0,t1)+105
+                    and min(abs(t0-outer), abs(t1-outer)) < 330):
+                distance = s0 + (t-t0)*ds/dt - s
+                if distance > 100:
+                    fronts.append(distance)
+        ahead = min(fronts, default=math.inf)
+        radius = radii[0] if self.direction > 0 else radii[1]
+        _, nose, side = BODY_MM
+        turn_reserve = math.hypot(radius + side, nose) + 45
+        if ahead <= turn_reserve + 380:
+            turn_yaw = heading + self.direction * math.pi/2
+            for follow in (530, 440, 665):
+                for offset in (390, 320, 475, 195, 255):
+                    yield waypoint(s+ahead-offset, t+self.direction*follow, turn_yaw, radius=90), True
+        if self.turns >= 4:
+            home_s, home_t = longitudinal(self.home, heading)
+            if -90 <= home_s-s < 700 and abs(home_t-t) < 550:
+                x, y = self.home.project(145, 0)
+                yield Waypoint(x, y, self.home.yaw, radius=95), False
+        available = ahead - turn_reserve
+        distances = dict.fromkeys(min(distance, available) for distance in (675, 515, 380, 235))
+        # Sample both sides of a narrowed corridor so a blocked centerline can be bypassed.
+        for dist in distances:
+            if dist >= 130:
+                for offset in (370, 450, 305, 535, 235, 610, 200, 680):
+                    yield waypoint(s+dist, outer+self.direction*offset), False
+
+
+def acquire() -> tuple[dict, list[np.ndarray]]:
+    samples = []
+    sequence = -1
+    until = time.monotonic() + 6
+    while len(samples) < 10 and time.monotonic() < until:
+        scan, _ = fetch_scan()
+        if scan and scan["sequence"] != sequence:
+            if scan.get("course") is None:
+                raise TrialBlocked("LiDAR orientation is uncalibrated")
+            sequence = scan["sequence"]
+            samples.append(scan_points(scan))
+        time.sleep(.018)
+    if len(samples) < 10:
+        raise TrialBlocked("Could not acquire ten complete LiDAR sweeps")
+    return scan, samples
+
+
+def corner_arc(grid: Map, start: Pose, waypoint: Waypoint, direction: int, radii):
+    angle = direction * yaw_delta(waypoint.yaw, start.yaw)
+    if not math.radians(10) <= angle <= math.radians(115):
+        return None
+    radius = radii[0] if direction > 0 else radii[1]
+    for lead in (0, 60, 120, 195, 295):
+        first = move(start, lead, 0, radii)
+        for fraction in (1, .86):
+            steer = -direction * fraction
+            arc = radius * angle / fraction
+            bend = move(first, arc, steer, radii)
+            tail = 120
+            exit_pose = move(bend, tail, 0, radii)
+            if math.hypot(exit_pose.x - waypoint.x, exit_pose.y - waypoint.y) > 235:
+                continue
+            goal = Waypoint(exit_pose.x, exit_pose.y, waypoint.yaw)
+            if (grid.arc_clear(start, lead, 0, goal, radii)
+                    and grid.arc_clear(first, arc, steer, goal, radii)
+                    and grid.arc_clear(bend, tail, 0, goal, radii)):
+                path = [Primitive(first, lead, 0)] if lead else []
+                path.extend((Primitive(bend, arc, steer), Primitive(exit_pose, tail, 0)))
+                return goal, True, path
+    return None
+
+
+def get_plan(grid: Map, start: Pose, lap: Lap, radii, *, reverse: bool = False):
+    candidates = list(lap.candidates(start, radii))
+    for goal, corner in candidates:
+        if corner and not reverse:
+            if result := corner_arc(grid, start, goal, lap.direction, radii):
+                return result
+    for corner in (True, False):
+        goals = tuple(goal for goal, turning in candidates if turning == corner and goal.has_clear_pose(grid))
+        if not goals:
+            continue
+        group = WaypointGroup(goals)
+        for step in (75, 54):
+            path, _ = plan(grid, start, group, step_mm=step, radii=radii,
+                           reverse_mm=REVERSE_DISTANCE_MM - REVERSE_BRAKE_MM if reverse else 0,
+                           max_nodes=7900, heuristic_weight=1.85)
+            if path:
+                goal = min((item for item in goals if item.reached(path[-1].end)),
+                           key=lambda item: item.distance(path[-1].end))
+                return goal, corner, path
+    raise TrialBlocked("No checked reverse and forward route" if reverse else "No forward path from the current mapped pose")
+
+
+def clearance_exit(grid: Map, recovery: Map, start: Pose, lap: Lap, radii, points: np.ndarray):
+    if not recovery.clear(start) or not live_arc_clear(points, 0, 0, radii, margin=RECOVERY_MARGIN_MM):
+        raise TrialBlocked("Live LiDAR or the map blocks the parked footprint")
+    models = [tuple(radius*scale for radius in radii) for scale in (.9, 1, 1.12)]
+    for distance in (55, 75, 100, 105, 150, 175, 200, 205):
+        for steer in (0, -.32, .32, -.45, .45, -.65, .65, -1, 1):
+            end = move(start, distance, steer, radii)
+            radius = min(28, distance / 4)
+            goal = Waypoint(end.x, end.y, end.yaw, radius=radius)
+            if not all(grid.clear(move(start, distance+shift, steer, model))
+                       for model in models for shift in (-radius, 0, 15)):
+                continue
+            if not all(recovery.arc_clear(start, distance+15, steer, goal, model)
+                       and live_arc_clear(points, distance+15, steer, model, margin=RECOVERY_MARGIN_MM)
+                       for model in models):
+                continue
+            try:
+                get_plan(grid, end, lap, radii)
+            except TrialBlocked:
+                continue
+            return goal, [Primitive(end, distance, steer)]
+    raise TrialBlocked("No swept path can leave the clearance margin")
+
+
+def keep_lidar_running(stop: Event) -> None:
+    while not stop.wait(1.0):
+        try:
+            fetch_scan()
+        except OSError:
+            pass
+
+
+def update_parked_map(runner: FieldRun, evidence: CourseEvidence, lap: Lap, preview: MapPreview, extra: int):
+    points, state = runner.settle(require_clear=False)
+    observations = [points]
+    for _ in range(extra):
+        result = runner.next_scan(time.monotonic() + .18, require_clear=False)
+        if result is None or not stationary(result[1]) or result[1]["count"] != state["count"]:
+            raise TrialBlocked("Map localization could not settle at the waypoint")
+        observations.append(result[0])
+    evidence.observe(runner.pose, observations)
+    grid = evidence.grid()
+    runner.grid, runner.registration = grid, Registration(grid)
+    lap.update_walls(runner.pose, runner.scan["course"])
+    lap.note_corner(runner.pose, runner.scan["course"])
+    preview.update_grid(evidence)
+    return points, state, grid
+
+
+def run(args: argparse.Namespace) -> int:
+    from a733_chassis_ws import daemon_request, reply_json
+
+    before = json.loads(reply_json(daemon_request("state")))
+    if not stationary(before):
+        raise TrialBlocked("The chassis must be parked to begin LiDAR navigation")
+    scan, samples = acquire()
+    after = json.loads(reply_json(daemon_request("state")))
+    if not stationary(after) or after["count"] != before["count"]:
+        raise TrialBlocked("The vehicle moved during map registration")
+    direction = 1 if args.direction == "ccw" else -1
+    right = scan["course"]["right" if direction>0 else "left"]
+    seed = Pose(-AXLE_TO_LIDAR, 0, 0)
+    loaded = args.map.is_file()
+    if loaded:
+        with np.load(args.map, allow_pickle=False) as data:
+            if int(data["resolution_mm"]) != CELL_MM or int(data["direction"]) != direction:
+                raise TrialBlocked("The saved map uses different navigation settings")
+            evidence = CourseEvidence(data["evidence"], data["origin"])
+            seed = Pose(*map(float, data["pose"]))
+            lap = Lap(Pose(*map(float, data["initial"])), float(data["axis"]), direction)
+            lap.trace = data["trace"].tolist()
+            lap.turns = int(data["turns"])
+            if "reverse_seconds" in data:
+                lap.reverse_seconds = float(data["reverse_seconds"])
+            elif "reversed" in data and bool(data["reversed"]):
+                lap.reverse_seconds = REVERSE_LAP_SECONDS
+            if "walls" in data:
+                lap.walls = data["walls"].tolist()
+    else:
+        if right is None:
+            raise TrialBlocked("No long outer wall at the initial pose")
+        lap = Lap(seed, math.radians(right["heading_deg"]), direction)
+        evidence = CourseEvidence()
+        evidence.observe(seed, samples)
+    grid = evidence.grid()
+    preview = MapPreview(evidence, lap)
+
+    def on_pose(pose: Pose) -> None:
+        lap.add(pose)
+        if args.execute:
+            preview.publish(pose)
+
+    runner = FieldRun(grid, Waypoint(seed.x, seed.y, seed.yaw), on_pose=on_pose)
+    runner.count, runner.pose = after["count"], seed
+    points, state = runner.settle(initial=True, require_clear=False)
+    lap.update_walls(runner.pose, scan["course"] if not loaded else runner.scan["course"])
+    if args.new_lap:
+        wall = runner.scan["course"]["right" if direction > 0 else "left"]
+        if wall is None or abs(wall["heading_deg"]) > 20:
+            raise TrialBlocked("Start a new lap from a parked pose aligned with the outer wall")
+        prior_walls = lap.walls
+        lap = Lap(runner.pose, runner.pose.yaw + math.radians(wall["heading_deg"]), direction)
+        lap.walls = prior_walls
+        preview.lap = lap
+    else:
+        lap.note_corner(runner.pose, runner.scan["course"])
+    if loaded:
+        evidence.observe(runner.pose, samples)
+        grid = evidence.grid()
+        runner.grid, runner.registration = grid, Registration(grid)
+        preview.update_grid(evidence)
+    status = "parked"
+    scanner_stop = Event()
+    scanner = None
+    if args.execute:
+        runner.lock()
+        preview.status = "running"
+        scanner = Thread(target=keep_lidar_running, args=(scanner_stop,), daemon=True)
+        scanner.start()
+    end = time.monotonic() + args.seconds
+    try:
+        failures = 0
+        pending = None
+        for index in count():
+            if time.monotonic() >= end:
+                raise TrialBlocked("The recorded lap reached its time limit")
+            if lap.done(runner.pose):
+                status = "lap_completed"
+                record("lap_completed", turns=lap.turns, pose=[runner.pose.x, runner.pose.y, runner.pose.yaw])
+                return 0
+            if args.execute:
+                preview.status = "planning"
+                preview.next_publish = 0.0
+                preview.publish(runner.pose)
+            reverse_time = min(REVERSE_COMMAND_S, REVERSE_LAP_SECONDS - lap.reverse_seconds - .03)
+            clear = grid.clear(runner.pose)
+            front = runner.scan["course"]["front_mm"]
+            recovering = False
+            if not clear or (front is not None and front <= BODY_MM[1] - AXLE_TO_LIDAR + 55):
+                # The cells still block the full body. The live sweep supplies the
+                # extra margin in millimetres without rounding the parked pose to a cell.
+                recovery_grid = evidence.grid(margin=0)
+                try:
+                    target, path = clearance_exit(grid, recovery_grid, runner.pose, lap, runner.radii, points)
+                except TrialBlocked:
+                    if not clear:
+                        raise
+                else:
+                    recovering = True
+                    runner.grid = recovery_grid
+                    corner = False
+                    record("clearance_recovery", distance=path[0].travel, steering=path[0].steer)
+            if not recovering:
+                try:
+                    if pending is None:
+                        target, corner, path = get_plan(grid, runner.pose, lap, runner.radii)
+                    else:
+                        target, corner = pending
+                        path = choose_path(grid, runner.pose, target, 0, runner.radii)
+                except TrialBlocked:
+                    points, state, grid = update_parked_map(runner, evidence, lap, preview, extra=8)
+                    try:
+                        target, corner, path = get_plan(grid, runner.pose, lap, runner.radii)
+                    except TrialBlocked:
+                        if not args.allow_reverse or reverse_time < .22:
+                            raise
+                        target, corner, path = get_plan(grid, runner.pose, lap, runner.radii, reverse=True)
+                pending = None
+            runner.passage = target
+            record("waypoint", count=state["count"], x=round(target.x), y=round(target.y),
+                   heading=round(math.degrees(target.yaw)), corner=corner, steps=len(path), index=index)
+            if not args.execute:
+                return 0
+            preview.status = "running"
+            preview.set_path(runner.pose, path, runner.radii)
+            preview.publish(runner.pose)
+            if index == 0:
+                now = runner.state()
+                if not stationary(now) or now["count"] != state["count"]:
+                    raise TrialBlocked("The vehicle moved before the first waypoint")
+            previous_count = state["count"]
+            reversing = path[0].travel < 0
+            try:
+                if reversing:
+                    spent = lap.reverse_seconds
+                    lap.reverse_seconds = spent + reverse_time + .03
+                    evidence.save(args.map, lap, runner.pose, status)
+                    elapsed = runner.reverse(path[0], brake_mm=REVERSE_BRAKE_MM, max_seconds=reverse_time)
+                    lap.reverse_seconds = spent + elapsed
+                    pending = target, corner
+                else:
+                    runner.follow(path, margin=RECOVERY_MARGIN_MM if recovering else 0)
+            except TrialBlocked as error:
+                record("replan", reason=str(error))
+            # A valid parked pose can touch the old map's clearance margin. Rebuild the grid
+            # from fresh observations before testing any new motion, never while driving.
+            points, state, grid = update_parked_map(runner, evidence, lap, preview, extra=3)
+            advance = previous_count - state["count"] if reversing else state["count"] - previous_count
+            if advance < 12:
+                failures += 1
+                if failures >= 2:
+                    raise TrialBlocked("The planned motion is blocked by the current LiDAR view")
+            else:
+                failures = 0
+            evidence.save(args.map, lap, runner.pose, status)
+            preview.publish(runner.pose, checkpoint=True)
+    except (TrialBlocked, OSError):
+        status = "blocked"
+        raise
+    finally:
+        scanner_stop.set()
+        if scanner is not None:
+            scanner.join(timeout=.25)
+        if args.execute:
+            runner.release()
+            stopped = runner.state()
+            until = time.monotonic() + 1.5
+            while not stationary(stopped) and time.monotonic() < until:
+                time.sleep(.045)
+                stopped = runner.state()
+            record("final_state", parked=stationary(stopped), count=stopped["count"])
+        if args.execute or not loaded:
+            evidence.save(args.map, lap, runner.pose, status)
+            preview.status = status
+            preview.publish(runner.pose, checkpoint=True)
+
+
+def main() -> int:
+    import fcntl
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--map", required=True, type=Path, help="Load or save the reusable course map")
+    parser.add_argument("--direction", choices=("ccw","cw"), default="ccw")
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--allow-reverse", action="store_true", help="Allow checked reverse maneuvers within one second per lap")
+    parser.add_argument("--new-lap", action="store_true", help="Reuse the map and start a lap at the current parked pose")
+    parser.add_argument("--seconds", type=int, choices=range(15,241), default=180, metavar="15–240")
+    args = parser.parse_args()
+    with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise TrialBlocked("Another LiDAR navigation process has the map open") from error
+        return run(args)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (TrialBlocked, OSError) as exc:
+        record("blocked", reason=str(exc))
+        raise SystemExit(1)

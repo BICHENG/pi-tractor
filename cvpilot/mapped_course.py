@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from course_map import (AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Map, Passage, Pose, Registration,
+from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Goal, Map, Passage, Pose, Registration,
                         move, plan, scan_points, yaw_delta)
 from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
 
@@ -27,24 +27,24 @@ def record(event: str, **values) -> None:
     print(json.dumps({"event": event, **values}), flush=True)
 
 
-def live_arc_clear(points: np.ndarray, length: float, steer: float, radii) -> bool:
+def live_arc_clear(points: np.ndarray, length: float, steer: float, radii, *, margin: float = 0) -> bool:
     start = Pose(-AXLE_TO_LIDAR, 0, 0)
     rear, front, side = BODY_MM
-    for sample in np.linspace(0, length, 7):
+    for sample in np.linspace(0, length, max(7, math.ceil(abs(length)/ARC_SAMPLE_MM) + 1)):
         pose = move(start, sample, steer, radii)
         x, y, angle = pose.lidar()
         a, b = math.cos(angle), math.sin(angle)
         shifted = points - (x, y)
         along = a * shifted[:, 0] + b * shifted[:, 1]
         across = -b * shifted[:, 0] + a * shifted[:, 1]
-        inside = ((rear - AXLE_TO_LIDAR <= along) & (along <= front - AXLE_TO_LIDAR)
-                  & (np.abs(across) <= side))
+        inside = ((rear - AXLE_TO_LIDAR - margin <= along) & (along <= front - AXLE_TO_LIDAR + margin)
+                  & (np.abs(across) <= side + margin))
         if inside.any():
             return False
     return True
 
 
-def choose_path(grid: Map, pose: Pose, passage: Passage, reverse_mm: int, radii=TURN_RADII):
+def choose_path(grid: Map, pose: Pose, passage: Goal, reverse_mm: int, radii=TURN_RADII):
     steps = (80, 64, 48, 32) if reverse_mm else (52, 48, 64, 36, 80)
     for step in steps:
         path, _ = plan(grid, pose, passage, reverse_mm=reverse_mm, step_mm=step, radii=radii)
@@ -53,11 +53,14 @@ def choose_path(grid: Map, pose: Pose, passage: Passage, reverse_mm: int, radii=
     raise TrialBlocked("No complete mapped route at the current pose")
 
 
-def verify_reverse_exit(grid: Map, start: Pose, passage: Passage, primitive, radii) -> None:
+def verify_reverse_exit(grid: Map, start: Pose, passage: Goal, primitive, radii, *, brake_mm: int = 9) -> None:
     # Both brake travel and the measured curvature vary between strokes.
+    stops = (primitive.travel + 12, primitive.travel - brake_mm)
+    if brake_mm > 9:
+        stops += (primitive.travel - brake_mm / 2,)
     for scale in (.9, 1.0, 1.12):
         reverse_radii = tuple(radius * scale for radius in REVERSE_RADII)
-        for travel in (primitive.travel + 12, primitive.travel - 9):
+        for travel in stops:
             if not grid.arc_clear(start, travel, primitive.steer, passage, reverse_radii):
                 raise TrialBlocked("Reverse stopping envelope intersects the map")
             stopped = move(start, travel, primitive.steer, reverse_radii)
@@ -65,7 +68,7 @@ def verify_reverse_exit(grid: Map, start: Pose, passage: Passage, primitive, rad
 
 
 class FieldRun:
-    def __init__(self, grid: Map, passage: Passage, radii=TURN_RADII):
+    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
         from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
 
@@ -75,6 +78,8 @@ class FieldRun:
         self.state = lambda: json.loads(reply_json(daemon_request("state")))
         self.ws_frame, self.ws_recv = ws_frame, ws_recv
         self.pose = Pose(-AXLE_TO_LIDAR, 0, 0)
+        self.on_pose = on_pose
+        self.scan = None
         self.radii = radii
         self.seq = -1
         self.count = 0
@@ -94,7 +99,7 @@ class FieldRun:
             "right_raw": servo.getfloat("steering_right_limit"), "reverse": servo.getboolean("steering_direction_revert"),
         }
 
-    def next_scan(self, deadline: float) -> tuple[np.ndarray, dict, float] | None:
+    def next_scan(self, deadline: float, *, require_clear: bool = True) -> tuple[np.ndarray, dict, float] | None:
         while time.monotonic() < deadline:
             scan, valid_until = fetch_scan()
             if not scan or scan["sequence"] == self.seq:
@@ -111,10 +116,15 @@ class FieldRun:
             guess = move(self.pose, delta, self.previous_steer, radii)
             points = scan_points(scan, rate, self.previous_steer, radii)
             match = self.registration.locate(points, guess)
-            if match is None or not self.grid.clear(match[0]) or not self.passage.allows(match[0]):
-                raise TrialBlocked("Live LiDAR could not establish a clear map pose")
+            if match is None:
+                raise TrialBlocked("Live LiDAR could not register to the map")
+            if require_clear and (not self.grid.clear(match[0]) or not self.passage.allows(match[0])):
+                raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, error = match
             self.count = state["count"]
+            self.scan = scan
+            if self.on_pose is not None:
+                self.on_pose(self.pose)
             return points, state, valid_until
         return None
 
@@ -141,12 +151,12 @@ class FieldRun:
             self.control.stop()
             self.claimed = False
 
-    def settle(self, *, initial: bool = False) -> tuple[np.ndarray, dict]:
+    def settle(self, *, initial: bool = False, require_clear: bool = True) -> tuple[np.ndarray, dict]:
         start = time.monotonic()
         deadline = start + (4 if initial else 2)
         stable = []
         while time.monotonic() < deadline:
-            result = self.next_scan(deadline)
+            result = self.next_scan(deadline, require_clear=require_clear)
             if result is None:
                 break
             points, state, _ = result
@@ -178,28 +188,29 @@ class FieldRun:
             raise TrialBlocked("Drive deadline expired or the control lease was revoked")
         self.previous_steer = steer
 
-    def feasible(self, points, travel, steer) -> bool:
+    def feasible(self, points, travel, steer, *, margin: float = 0) -> bool:
         radii = REVERSE_RADII if travel < 0 else self.radii
         return (self.grid.arc_clear(self.pose, travel, steer, self.passage, radii)
-                and live_arc_clear(points, travel, steer, radii))
+                and live_arc_clear(points, travel, steer, radii, margin=margin))
 
-    def reverse(self, primitive) -> None:
+    def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S) -> float:
         if primitive.travel >= 0 or abs(primitive.travel) > REVERSE_DISTANCE_MM:
             raise TrialBlocked("Reverse primitive exceeds its distance budget")
         points, state = self.settle()
-        verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii)
+        verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii, brake_mm=brake_mm)
         length = abs(primitive.travel)
         for scale in (.86, 1.0, 1.23):
             estimate = tuple(radius * scale for radius in REVERSE_RADII)
-            if not self.grid.arc_clear(self.pose, -(length + 9), primitive.steer, self.passage, estimate):
+            if not self.grid.arc_clear(self.pose, -(length + brake_mm), primitive.steer, self.passage, estimate):
                 raise TrialBlocked("Full reverse sweep is blocked on the map")
-            if not live_arc_clear(points, -(length + 9), primitive.steer, estimate):
+            if not live_arc_clear(points, -(length + brake_mm), primitive.steer, estimate):
                 raise TrialBlocked("Live LiDAR blocks the reverse sweep")
         origin = state["count"]
         start = time.monotonic()
-        expires = start + REVERSE_COMMAND_S
+        duration = min(REVERSE_COMMAND_S, max_seconds)
+        expires = start + duration
         actual = 0.0
-        record("reverse_begin", planned_mm=length, maximum_command_s=REVERSE_COMMAND_S)
+        record("reverse_begin", planned_mm=length, maximum_command_s=duration)
         try:
             while time.monotonic() < expires:
                 result = self.next_scan(min(expires, time.monotonic() + .145))
@@ -223,8 +234,9 @@ class FieldRun:
         record("reverse_stopped", commanded_s=round(elapsed, 3),
                travel_mm=round((origin - final["count"]) / COUNTS_PER_MM),
                stopped=stationary(final))
+        return elapsed
 
-    def follow(self, path) -> None:
+    def follow(self, path, *, margin: float = 0) -> None:
         samples = [self.pose]
         commands = [path[0].steer]
         for primitive in path:
@@ -260,8 +272,9 @@ class FieldRun:
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 travel = min(55, math.hypot(dx, dy))
                 options = []
-                for candidate in (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1):
-                    if not self.feasible(points, max(48, travel), candidate):
+                candidates = (scheduled,) if margin else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
+                for candidate in candidates:
+                    if not self.feasible(points, max(48, travel), candidate, margin=margin):
                         continue
                     expected = move(self.pose, travel, candidate, self.radii)
                     alignment = 75 * yaw_delta(expected.yaw, aim.yaw)

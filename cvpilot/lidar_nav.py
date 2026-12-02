@@ -9,6 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from functools import cache
+from hashlib import sha256
 from itertools import count
 import json
 import math
@@ -22,12 +23,13 @@ from typing import Callable, Sequence
 import cv2
 import numpy as np
 
+from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, record_plan
 from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
                         assemble, move, plan, scan_points, yaw_delta)
 from course_route import CourseGate, CourseRoute
 from course_speed import DEFAULT_CALIBRATION, SpeedCalibration
 from course_trial import TrialBlocked, fetch_scan, stationary
-from mapped_course import (FORWARD_LOOKAHEAD_MM, FORWARD_STOP_MM, LIVE_CLEARANCE_MM, REVERSE_COMMAND_S, REVERSE_DISTANCE_MM,
+from mapped_course import (FORWARD_LOOKAHEAD_MM, FORWARD_RATE, FORWARD_STOP_MM, LIVE_CLEARANCE_MM, REVERSE_COMMAND_S, REVERSE_DISTANCE_MM,
                            FieldRun, check_reverse_sweep, choose_path, live_arc_clear, record, verify_reverse_exit)
 
 
@@ -181,6 +183,7 @@ class MapPreview:
         self.peak_cnt_s = 0
         self.stop_counts = {"planned": 0, "protection": 0}
         self.last_stop = None
+        self.benchmark = None
         self.update_grid(evidence)
 
     def start_run(self, state: dict, *, whole_lap: bool) -> None:
@@ -276,6 +279,8 @@ class MapPreview:
                 "stops": self.stop_counts, "last_stop": self.last_stop, "speed": list(self.speed),
                 "peak_cnt_s": self.peak_cnt_s,
             }
+            if self.benchmark is not None:
+                payload["run"]["benchmark"] = self.benchmark
         body = json.dumps(payload, separators=(",", ":"))
         for path in (self.live_path, self.saved_path) if checkpoint else (self.live_path,):
             try:
@@ -616,9 +621,10 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
 
 class CourseContinuation:
     def __init__(self, planner, grid: Map, gates: tuple[CourseGate, ...], radii, window: CourseWindow,
-                 deadline: float, on_append=None):
+                 deadline: float, on_append=None, on_event=None):
         self.planner, self.grid, self.gates, self.radii = planner, grid, gates, radii
         self.window, self.deadline, self.on_append = window, deadline, on_append
+        self.on_event = on_event
         self.future = None
         self.unavailable = False
         self.retried = False
@@ -632,6 +638,10 @@ class CourseContinuation:
             tail_points = lidar_points(map_points(points, pose), end)
             self.future = self.planner.submit(plan_course_window, self.grid, end, self.gates, index, self.radii,
                                               tail_points, expires, gate_count=CONTINUATION_GATES)
+            if self.on_event is not None:
+                record_plan(self.on_event, source="rolling", grid=self.grid, start=end, gates=self.gates, index=index,
+                            radii=self.radii, points=tail_points, deadline=expires, gate_count=CONTINUATION_GATES,
+                            submitted_ns=round(self.requested_at * 1_000_000_000))
         except BrokenProcessPool as error:
             self.unavailable = True
             record("course_continuation_unavailable", next_gate=index, reason=str(error))
@@ -647,6 +657,9 @@ class CourseContinuation:
         try:
             result = future.result()
         except (TrialBlocked, BrokenProcessPool) as error:
+            if self.on_event is not None:
+                self.on_event("planning_result", source="rolling", gate=self.window.next_gate,
+                              submitted_ns=round(self.requested_at * 1_000_000_000), reason=str(error))
             end = self.window.path[-1].end
             if (isinstance(error, TrialBlocked) and not self.retried
                     and math.hypot(end.x - pose.x, end.y - pose.y) >= 500):
@@ -661,6 +674,9 @@ class CourseContinuation:
             raise TrialBlocked("The route continuation does not join the verified endpoint")
         self.window = result
         self.retried = False
+        if self.on_event is not None:
+            self.on_event("planning_result", source="rolling", gate=result.first_gate, through_gate=result.next_gate,
+                          submitted_ns=round(self.requested_at * 1_000_000_000), reason=result.limited_by or None)
         record("course_continuation", from_gate=result.first_gate, through_gate=result.next_gate,
                latency_ms=round((time.monotonic()-self.requested_at)*1000), limited_by=result.limited_by)
         if self.on_append is not None:
@@ -849,7 +865,7 @@ def refresh_saved_clearance(runner: FieldRun, evidence: CourseEvidence, state: d
     return None
 
 
-def run(args: argparse.Namespace) -> int:
+def run(args: argparse.Namespace, benchmark: CourseBenchmark | None = None) -> int:
     from a733_chassis_ws import DEFAULT_CONFIG, daemon_request, reply_json
 
     before = json.loads(reply_json(daemon_request("state")))
@@ -879,11 +895,11 @@ def run(args: argparse.Namespace) -> int:
                 lap.reverse_seconds = REVERSE_LAP_SECONDS
             if "walls" in data:
                 lap.walls = data["walls"].tolist()
-            if args.new_lap and "status" in data and str(data["status"]) == "lap_completed":
-                route_reference = data["trace"]
-            elif "route_reference" in data:
+            if "route_reference" in data:
                 route_reference = data["route_reference"]
                 route_index = 0 if args.new_lap else int(data["route_gate"])
+            elif args.new_lap and "status" in data and str(data["status"]) == "lap_completed":
+                route_reference = data["trace"]
     else:
         if right is None:
             raise TrialBlocked("No long outer wall at the initial pose")
@@ -899,12 +915,20 @@ def run(args: argparse.Namespace) -> int:
         if preview.started_at is not None:
             preview.publish(pose)
 
+    emit = benchmark.emit if benchmark is not None else None
+    segmented = benchmark is not None and benchmark.metadata["mode"] == "segmented"
     runner = FieldRun(grid, Waypoint(seed.x, seed.y, seed.yaw), on_pose=on_pose,
-                      on_state=preview.sample_chassis if args.execute else None)
+                      on_state=preview.sample_chassis if args.execute else None, on_event=emit)
     calibration = None
-    if args.speed_calibration is not None or DEFAULT_CALIBRATION.is_file():
+    calibration_path = args.speed_calibration or DEFAULT_CALIBRATION
+    if not segmented and (args.speed_calibration is not None or calibration_path.is_file()):
+        if benchmark is not None:
+            data = calibration_path.read_bytes()
+            calibration_path = benchmark.directory / "speed-calibration.json"
+            calibration_path.write_bytes(data)
+            benchmark.metadata["speed_calibration_sha256"] = sha256(data).hexdigest()
         try:
-            calibration = SpeedCalibration.load(args.speed_calibration or DEFAULT_CALIBRATION, DEFAULT_CONFIG, runner.max_rate)
+            calibration = SpeedCalibration.load(calibration_path, DEFAULT_CONFIG, runner.max_rate)
         except ValueError as error:
             raise TrialBlocked(str(error)) from error
         record("speed_calibration", targets=[band.target for band in calibration.bands])
@@ -917,9 +941,25 @@ def run(args: argparse.Namespace) -> int:
     route = None
     if route_reference is not None:
         try:
-            route = CourseRoute(route_reference, runner.pose if args.new_lap else lap.home, direction, route_index)
+            route = CourseRoute(route_reference, lap.home, direction, route_index)
         except ValueError as error:
             raise TrialBlocked(str(error)) from error
+    if benchmark is not None:
+        if route is None:
+            raise TrialBlocked("A LiDAR benchmark needs a saved complete course")
+        if not route.at_start(runner.pose):
+            raise TrialBlocked("The parked chassis is outside the saved lap start zone")
+        course_hash = sha256(np.asarray(route.reference, dtype="<f8").tobytes())
+        course_hash.update(np.asarray([route.home.x, route.home.y, route.home.yaw, direction], dtype="<f8").tobytes())
+        map_hash = sha256(evidence.values.tobytes())
+        map_hash.update(np.asarray([*evidence.values.shape, *evidence.origin, CELL_MM], dtype="<i8").tobytes())
+        finish = route.gates[-1].pose
+        benchmark.metadata.update(course_sha256=course_hash.hexdigest(), map_evidence_sha256=map_hash.hexdigest(),
+                                  chassis_sha256=sha256(DEFAULT_CONFIG.read_bytes()).hexdigest(),
+                                  speed_targets_cnt_s=[band.target for band in calibration.bands] if calibration else [FORWARD_RATE],
+                                  start_pose=[runner.pose.x, runner.pose.y, runner.pose.yaw],
+                                  finish_line=[finish.x, finish.y, finish.yaw])
+        preview.benchmark = {"run_id": benchmark.directory.name, "mode": benchmark.metadata["mode"]}
     if args.new_lap:
         wall = runner.scan["course"]["right" if direction > 0 else "left"]
         if wall is not None and abs(wall["heading_deg"]) <= 20:
@@ -931,7 +971,8 @@ def run(args: argparse.Namespace) -> int:
         else:
             raise TrialBlocked("Start a new lap from a parked pose aligned with the outer wall")
         prior_walls = lap.walls
-        lap = Lap(runner.pose, axis, direction)
+        lap = Lap(route.home if route is not None else runner.pose, axis, direction)
+        lap.trace = [[runner.pose.x, runner.pose.y, runner.pose.yaw]]
         lap.walls = prior_walls
         preview.lap = lap
     else:
@@ -946,9 +987,13 @@ def run(args: argparse.Namespace) -> int:
         nonlocal finish_crossed
         if route.advance(pose):
             record("course_gate", index=route.index, total=len(route.gates), count=chassis["count"])
+            if emit is not None:
+                emit("course_gate", index=route.index, total=len(route.gates), count=chassis["count"])
         if not finish_crossed and route.index == len(route.gates) and lap.done(pose):
             finish_crossed = True
             preview.crossed_lap()
+            if emit is not None:
+                emit("finish_confirmation", count=chassis["count"], pose=[pose.x, pose.y, pose.yaw])
         return finish_crossed
 
     if loaded:
@@ -961,7 +1006,7 @@ def run(args: argparse.Namespace) -> int:
     scanner = None
     if args.execute:
         runner.lock()
-        at_home = math.hypot(runner.pose.x - lap.home.x, runner.pose.y - lap.home.y) <= 25
+        at_home = route.at_start(runner.pose) if route is not None else math.hypot(runner.pose.x - lap.home.x, runner.pose.y - lap.home.y) <= 25
         preview.start_run(state, whole_lap=timing_from_start and at_home)
         preview.status = "planning"
         preview.publish(runner.pose)
@@ -972,7 +1017,7 @@ def run(args: argparse.Namespace) -> int:
     active_count = None
     terminal_stop = None
     try:
-        if args.execute and route is not None:
+        if args.execute and route is not None and not segmented:
             planner = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
         failures = 0
         pending = None
@@ -1003,13 +1048,19 @@ def run(args: argparse.Namespace) -> int:
             for attempt in range(3):
                 route_error = "The saved map blocks the parked footprint"
                 if grid.clear(runner.pose):
+                    planning_started = time.monotonic_ns()
                     try:
                         if pending is None:
                             if route is None:
                                 departure = get_plan(grid, runner.pose, lap, runner.radii, points)
                             else:
+                                gate_count = 1 if segmented else STARTING_GATES
+                                if emit is not None:
+                                    record_plan(emit, source="parked", grid=grid, start=runner.pose, gates=route.gates,
+                                                index=route.index, radii=runner.radii, points=points, deadline=end,
+                                                gate_count=gate_count, submitted_ns=planning_started)
                                 window = plan_course_window(grid, runner.pose, route.gates, route.index, runner.radii,
-                                                            points, end, gate_count=STARTING_GATES if planner else len(route.gates))
+                                                            points, end, gate_count=gate_count)
                                 if window.limited_by:
                                     record("course_window_limited", through_gate=window.next_gate, reason=window.limited_by)
                                 departure = window.target, window.corner, window.path
@@ -1021,9 +1072,15 @@ def run(args: argparse.Namespace) -> int:
                                 raise TrialBlocked("Live LiDAR blocks the planned reverse exit")
                             departure = target, corner, exit_path
                     except TrialBlocked as error:
+                        if emit is not None:
+                            emit("planning_result", source="parked", gate=route.index,
+                                 submitted_ns=planning_started, reason=str(error))
                         route_error = str(error)
                         pending = None
                     else:
+                        if emit is not None:
+                            emit("planning_result", source="parked", gate=route.index,
+                                 submitted_ns=planning_started, reason=None)
                         target, corner, path = departure
                         break
                 if route is not None:
@@ -1092,7 +1149,7 @@ def run(args: argparse.Namespace) -> int:
                     if window is not None and planner is not None and window.next_gate < len(route.gates):
                         continuation = CourseContinuation(
                             planner, grid, route.gates, runner.radii, window, end,
-                            on_append=lambda pose, steps: preview.set_path(pose, steps, runner.radii, append=True))
+                            on_append=lambda pose, steps: preview.set_path(pose, steps, runner.radii, append=True), on_event=emit)
                         continuation.prefetch(runner.pose, points)
                     stop_reason = runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
                                                 on_progress=record_gate if route is not None else None, continuation=continuation,
@@ -1114,6 +1171,8 @@ def run(args: argparse.Namespace) -> int:
                 stop_kind = "finish"
             if advance >= 12 or stop_reason is not None:
                 preview.note_stop(stop_kind, stop_reason, moved=advance >= 12)
+                if emit is not None:
+                    emit("stop", kind=stop_kind, reason=stop_reason, moved=advance >= 12)
             if advance < 12:
                 failures += 1
                 if failures >= 2:
@@ -1151,9 +1210,18 @@ def run(args: argparse.Namespace) -> int:
                     moved = active_count is not None and abs(stopped["count"] - active_count) >= 12
                     preview.note_stop(*terminal_stop, moved=parked and moved)
                 preview.finish_run(completed=status == "lap_completed")
+                if emit is not None and parked:
+                    emit("parked", count=stopped["count"], chassis=stopped)
             if args.execute or not loaded:
                 evidence.save(args.map, lap, runner.pose, status)
                 preview.status = status
+                if args.execute and benchmark is not None:
+                    result = benchmark.finish(status, parked=parked, count=stopped["count"],
+                                              gates=[route.index, len(route.gates)], stops=preview.stop_counts,
+                                              reason=None if terminal_stop is None else terminal_stop[1],
+                                              saved_map_sha256=sha256(args.map.read_bytes()).hexdigest())
+                    preview.benchmark.update(metrics=result["metrics"], recording_complete=result["recording_complete"],
+                                             first_command_to_finish_confirmation_ms=result["first_command_to_finish_confirmation_ms"])
                 preview.publish(runner.pose, checkpoint=True)
             if args.execute and not parked:
                 raise TrialBlocked("Chassis did not come to a confirmed stop")
@@ -1172,14 +1240,33 @@ def main() -> int:
     parser.add_argument("--allow-reverse", action="store_true", help="Allow up to one second per lap when rear clearance is observed")
     parser.add_argument("--new-lap", action="store_true", help="Reuse the map and start a lap at the current parked pose")
     parser.add_argument("--speed-calibration", type=Path, help="Measured braking and turning limits for this chassis")
+    parser.add_argument("--benchmark", choices=MODES, help="Time a new lap and archive its inputs, actions, and results")
+    parser.add_argument("--benchmark-directory", type=Path, default=BENCHMARK_DIRECTORY)
     parser.add_argument("--seconds", type=int, choices=range(15,241), default=180, metavar="15–240")
     args = parser.parse_args()
+    if args.benchmark == "segmented" and args.speed_calibration is not None:
+        parser.error("The segmented benchmark uses a fixed 530 cnt/s target")
     with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise TrialBlocked("Another LiDAR navigation process has the map open") from error
-        return run(args)
+        if args.benchmark is None:
+            return run(args)
+        benchmark = CourseBenchmark(args.benchmark_directory, args.map, args.benchmark, execute=args.execute)
+        record("benchmark", directory=str(benchmark.directory), mode=args.benchmark)
+        args.map, args.new_lap = benchmark.map, True
+        try:
+            code = run(args, benchmark)
+        except KeyboardInterrupt:
+            benchmark.finish("interrupted")
+            raise
+        except (TrialBlocked, OSError, ValueError) as error:
+            benchmark.finish("blocked", reason=str(error))
+            raise
+        else:
+            benchmark.finish("verified_departure")
+            return code
 
 
 if __name__ == "__main__":

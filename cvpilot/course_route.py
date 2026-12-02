@@ -79,6 +79,11 @@ class CourseRoute:
             return True
         return False
 
+    def at_start(self, position: Pose) -> bool:
+        return (self.gates[-1].contains(position, slack=28)
+                or (math.hypot(position.x - self.home.x, position.y - self.home.y) <= 25
+                    and abs(yaw_delta(position.yaw, self.home.yaw)) <= math.radians(22)))
+
     def done(self, position: Pose, trace) -> bool:
         if self.index != len(self.gates) or len(trace) < 3:
             return False

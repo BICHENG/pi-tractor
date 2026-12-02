@@ -97,6 +97,7 @@ CAMERA_STATUS_SHELL = (
 )
 CVPILOT_FILES = [
     "bev_segmentation.py",
+    "course_benchmark.py",
     "course_map.py",
     "course_route.py",
     "course_speed.py",

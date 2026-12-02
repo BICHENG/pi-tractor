@@ -544,7 +544,8 @@ class LidarPreview:
             if age <= 0.55:
                 if scan["course"] is None:
                     return {"status": "uncalibrated"}, b""
-                return {"status": "live", "age_ms": round(age * 1000), **scan}, encoded
+                return {"status": "live", "age_ms": round(age * 1000),
+                        "scan_monotonic_ns": round(updated * 1_000_000_000), **scan}, encoded
             return {"status": "no_scan"}, b""
         if self.thread is not None and now - self.started_at > 2:
             return {"status": "no_scan"}, b""

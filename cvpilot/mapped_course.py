@@ -105,8 +105,10 @@ def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points,
 
 class FieldRun:
     registration_full_support = True
+    on_event = None
+    motion_recorded = False
 
-    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None, on_state=None):
+    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None, on_state=None, on_event=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
         from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
 
@@ -118,6 +120,7 @@ class FieldRun:
         self.pose = Pose(-AXLE_TO_LIDAR, 0, 0)
         self.on_pose = on_pose
         self.on_state = on_state
+        self.on_event = on_event
         self.scan = None
         self.radii = radii
         self.seq = -1
@@ -153,6 +156,7 @@ class FieldRun:
             if not scan or scan["sequence"] == self.seq:
                 time.sleep(.012)
                 continue
+            observed_ns = time.monotonic_ns()
             self.seq = scan["sequence"]
             state = self.state()
             for field in ("aux_button_seq", "aux_sensor_done_seq"):
@@ -164,7 +168,15 @@ class FieldRun:
             anchored = parked_reference is not None and state["count"] == parked_reference[1] and stationary(state)
             guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
             points = scan_points(scan, rate, self.previous_steer, radii)
+            registration_started_ns = time.monotonic_ns()
             match = self.registration.locate(points, guess)
+            if self.on_event is not None:
+                registration_finished_ns = time.monotonic_ns()
+                pose = None if match is None else [match[0].x, match[0].y, match[0].yaw]
+                self.on_event("scan", frame=scan, chassis=state, observed_ns=observed_ns,
+                              registration_started_ns=registration_started_ns, registration_finished_ns=registration_finished_ns,
+                              registration_residual_mm=None if match is None else match[1],
+                              pose=pose, guess=[guess.x, guess.y, guess.yaw], previous_steer=self.previous_steer)
             if match is None:
                 registration_failed = True
                 continue
@@ -193,10 +205,16 @@ class FieldRun:
         sock = self.control.sock
 
         def stop_motor(steering):
-            sock.sendall(self.ws_frame({"steering": steering, "target_encoder_rate": 0}))
+            frame = self.ws_frame({"steering": steering, "target_encoder_rate": 0})
+            sent_ns = time.monotonic_ns()
+            sock.sendall(frame)
             state = self.ws_recv(sock)
+            ack_ns = time.monotonic_ns()
             if not state.get("control_owner") or state.get("target_encoder_rate") != 0:
                 raise TrialBlocked("Chassis did not acknowledge zero output")
+            if self.on_event is not None and self.motion_recorded:
+                self.motion_recorded = False
+                self.on_event("brake", sent_ns=sent_ns, ack_ns=ack_ns, count=state.get("count"), feedback=state)
             if self.on_state is not None:
                 self.on_state(state)
             return state
@@ -259,6 +277,8 @@ class FieldRun:
                     record("map_pose", x=round(self.pose.x), y=round(self.pose.y),
                            yaw=round(math.degrees(self.pose.yaw), 1), count=state["count"])
                     self.previous_steer = 0.0
+                    if self.on_event is not None:
+                        self.on_event("parked", count=state["count"], chassis=state)
                     if self.on_pose is not None:
                         self.on_pose(self.pose)
                     return points, state
@@ -268,6 +288,13 @@ class FieldRun:
     def drive(self, steer: float, rate: float, valid_until: float) -> None:
         request = steering_request(steer, **self.steering_limits)
         action = self.control.set_control(request, rate * 100 / self.max_rate, valid_until=valid_until)
+        feedback = self.control.command_feedback
+        if self.on_event is not None:
+            self.on_event("command", sequence=self.seq, steer=steer, request_steer=request,
+                          target_cnt_s=rate, deadline_ns=round(valid_until * 1_000_000_000),
+                          sent_ns=self.control.command_sent_ns, ack_ns=self.control.command_ack_ns,
+                          accepted=not action.expired and feedback is not None, feedback=feedback)
+            self.motion_recorded |= not action.expired and feedback is not None and rate != 0
         if action.expired or self.control.command_feedback is None:
             raise TrialBlocked("Drive deadline expired or the control lease was revoked")
         if self.on_state is not None:
@@ -477,6 +504,12 @@ class FieldRun:
                 if time.monotonic() >= valid_until:
                     continue
                 self.drive(steering, request, valid_until)
+                if self.on_event is not None:
+                    heading = yaw_delta(self.pose.yaw, closest.yaw)
+                    lateral = (y - closest.y) * math.cos(closest.yaw) - (x - closest.x) * math.sin(closest.yaw)
+                    self.on_event("tracking", sequence=self.seq, lateral_error_mm=abs(lateral),
+                                  heading_error_deg=abs(math.degrees(heading)),
+                                  speed_error_cnt_s=abs(measured - state["target_encoder_rate"]))
                 if off_path and not rejoining:
                     record("tracking_rejoin", error_mm=round(tracking_error, 1), target_cnt_s=request)
                 rejoining = off_path

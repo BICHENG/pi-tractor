@@ -654,6 +654,8 @@ class VehicleIO:
         self.next_retry_at = 0.0
         self.state: dict[str, Any] = {}
         self.command_feedback: dict[str, Any] | None = None
+        self.command_sent_ns: int | None = None
+        self.command_ack_ns: int | None = None
         self._loopback = False
         self.apply_config(config or load_config())
 
@@ -709,6 +711,7 @@ class VehicleIO:
     def set_control(self, steer: float, speed: float, *, valid_until: float | None = None) -> DriveAction:
         command = self.target_action(steer, speed).stop_if_expired(valid_until)
         self.command_feedback = None
+        self.command_sent_ns = self.command_ack_ns = None
         try:
             if self.sock is None:
                 if time.monotonic() < self.next_retry_at:
@@ -725,8 +728,11 @@ class VehicleIO:
             ):
                 # Compare the deadline in the chassis process only on the same host.
                 message["drive_deadline_monotonic_ns"] = int(valid_until * 1_000_000_000)
-            self.sock.sendall(ws_frame(message))
+            frame = ws_frame(message)
+            self.command_sent_ns = time.monotonic_ns()
+            self.sock.sendall(frame)
             self.state = ws_recv(self.sock)
+            self.command_ack_ns = time.monotonic_ns()
             if self.state.get("status") == "error" and self.state.get("error") == "err expired_drive":
                 command = DriveAction(0.0, 0.0, 0.0, expired=True)
             elif not command.expired and self.state.get("status") == "ok" and self.state.get("control_owner"):

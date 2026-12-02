@@ -180,22 +180,13 @@ class Map:
         self.occupied = np.asarray(occupied, dtype=bool)
         self.h, self.w = free.shape
         self.margin = margin
-        unknown_or_occupied = np.ascontiguousarray(~(self.free & ~self.occupied), dtype=np.uint8)
+        self._unknown_or_occupied = np.ascontiguousarray(~(self.free & ~self.occupied), dtype=np.uint8)
         self.body = body
         rear, nose, half_width = body
         extent = math.ceil((max(abs(rear), nose) + half_width + 2 * margin) / CELL_MM)
         samples = np.arange(-extent, extent + 1, dtype=float) * CELL_MM
-        gx, gy = np.meshgrid(samples, samples)
-        slices = []
-        for yaw_bin in range(ANGLE_STEPS):
-            yaw = yaw_bin * math.tau / ANGLE_STEPS
-            a, b = math.cos(yaw), math.sin(yaw)
-            along, across = a * gx + b * gy, -b * gx + a * gy
-            kernel = ((rear - margin <= along) & (along <= nose + margin)
-                      & (np.abs(across) <= half_width + margin)).astype(np.uint8)
-            slices.append(cv2.dilate(unknown_or_occupied, kernel,
-                                     borderType=cv2.BORDER_CONSTANT, borderValue=1))
-        self.blocked = np.stack(slices)
+        self._footprint_samples = np.meshgrid(samples, samples)
+        self._blocked: dict[int, np.ndarray] = {}
 
     def index(self, pose: Pose) -> tuple[int, int, int]:
         x = round((pose.x - self.origin[0]) / CELL_MM)
@@ -205,7 +196,20 @@ class Map:
 
     def clear(self, pose: Pose) -> bool:
         x, y, angle = self.index(pose)
-        return 0 <= x < self.w and 0 <= y < self.h and not self.blocked[angle, y, x]
+        if not (0 <= x < self.w and 0 <= y < self.h):
+            return False
+        if angle not in self._blocked:
+            rear, nose, half_width = self.body
+            margin = self.margin
+            gx, gy = self._footprint_samples
+            yaw = angle * math.tau / ANGLE_STEPS
+            a, b = math.cos(yaw), math.sin(yaw)
+            along, across = a * gx + b * gy, -b * gx + a * gy
+            kernel = ((rear - margin <= along) & (along <= nose + margin)
+                      & (np.abs(across) <= half_width + margin)).astype(np.uint8)
+            self._blocked[angle] = cv2.dilate(self._unknown_or_occupied, kernel,
+                                              borderType=cv2.BORDER_CONSTANT, borderValue=1)
+        return not self._blocked[angle][y, x]
 
     def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Goal | None,
                   radii=TURN_RADII) -> bool:
@@ -355,8 +359,11 @@ class Registration:
             raise ValueError("The map has too few registered returns")
         # FLANN_INDEX_KDTREE_SINGLE gives exact nearest neighbours for this small 2D map.
         self.tree = cv2.flann_Index(self.surface, {"algorithm": 4, "leaf_max_size": 12})
-        self.distance_to_wall = cv2.distanceTransform(np.uint8(~grid.occupied), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL_MM
         self.full_support = False
+
+    @cached_property
+    def distance_to_wall(self) -> np.ndarray:
+        return cv2.distanceTransform(np.uint8(~self.grid.occupied), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL_MM
 
     @cached_property
     def wall_normals(self) -> tuple[np.ndarray, np.ndarray]:

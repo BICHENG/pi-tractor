@@ -125,18 +125,15 @@ class Slam:
         self.registration = Registration(self.grid)
 
     def fuse(self, pose: Pose, points: np.ndarray) -> bool:
-        if not changed_view(self.last_fused, pose):
+        previous = self.last_fused
+        if (math.hypot(pose.x - previous.x, pose.y - previous.y) < CELL_MM
+                and abs(yaw_delta(pose.yaw, previous.yaw)) < math.radians(2.5)):
             return False
         self.evidence.observe(pose, [points])
         self.grid = self.evidence.grid()
         self.registration = Registration(self.grid)
         self.last_fused = pose
         return True
-
-
-def changed_view(previous: Pose, pose: Pose) -> bool:
-    return (math.hypot(pose.x - previous.x, pose.y - previous.y) >= 120
-            or abs(yaw_delta(pose.yaw, previous.yaw)) >= math.radians(15))
 
 
 class Laps:
@@ -662,8 +659,6 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     last_crossing = None
     parked = False
     docked = False
-    views = []
-    last_view = start_pose
     recent_scans = deque(maxlen=5)
     path_scans = deque(maxlen=24)
     recovery_used = False
@@ -797,9 +792,9 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             runner.drive(steer, rate, min(valid, deadline))
             if last_crossing is None:
                 last_crossing = runner.control.command_sent_ns or time.monotonic_ns()
-            if runner.registration_valid and changed_view(last_view, pose):
-                views.append((pose, points))
-                last_view = pose
+            if line is None and runner.registration_valid and slam.fuse(pose, points):
+                runner.grid, runner.registration = slam.grid, slam.registration
+                preview.update_grid()
             preview.publish(pose, state, "running", steer=steer, travel=travel, radii=runner.radii)
     except (TrialBlocked, OSError, ValueError) as error:
         status, reason = "blocked", str(error)
@@ -821,11 +816,6 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     if status == "lap_completed":
         benchmark.emit("finish_confirmation", count=state["count"],
                        distance_mm=math.hypot(runner.pose.x - home.x, runner.pose.y - home.y))
-    for pose, points in views:
-        slam.evidence.observe(pose, [points])
-    if views:
-        slam.grid = slam.evidence.grid()
-        preview.update_grid()
     slam.evidence.save(benchmark.map, laps, runner.pose, status)
     if parked and args.reference is None:
         slam.evidence.save(args.map, laps, runner.pose, status)

@@ -131,6 +131,8 @@ class LidarNavigationTest(unittest.TestCase):
             return points, idle
 
         def step(_deadline, **_scan_options):
+            if runner.next_scan.call_count == 2:
+                self.assertIs(runner.registration, initial_registration if fitted else updated_registration)
             angle = next(turns)
             runner.pose = Pose(radius * math.sin(angle), radius * (1 - math.cos(angle)), angle)
             runner.scan = {**scan, "scan_monotonic_ns": round(angle * 1e9)}
@@ -146,7 +148,16 @@ class LidarNavigationTest(unittest.TestCase):
 
         slam = Mock()
         slam.grid = self.grid
-        slam.fuse.return_value = False
+        initial_registration, updated_registration = Mock(), Mock()
+        slam.registration = initial_registration
+
+        def fuse(_pose, _points):
+            if slam.registration is updated_registration:
+                return False
+            slam.registration = updated_registration
+            return True
+
+        slam.fuse.side_effect = fuse
         start_match = Mock()
         start_match.locate.side_effect = lambda cloud, pose: (pose, 2)
         with TemporaryDirectory() as directory:
@@ -190,6 +201,7 @@ class LidarNavigationTest(unittest.TestCase):
                     self.assertEqual({command.args[1] for command in runner.drive.call_args_list}, {530})
                     self.assertTrue(all(-1 <= command.args[0] < 0 for command in runner.drive.call_args_list))
                     self.assertEqual(args.map.read_bytes(), b"original input map")
+                    slam.fuse.assert_not_called()
                     slam.evidence.save.assert_called_once()
 
     def test_arc_steers_around_a_close_obstacle_or_stops(self):

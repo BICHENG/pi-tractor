@@ -5,6 +5,7 @@ from functools import cached_property, lru_cache
 from heapq import heappop, heappush
 from itertools import count
 import math
+from pathlib import Path
 import time
 from typing import Callable, Protocol
 
@@ -36,6 +37,53 @@ class Pose:
 
     def lidar(self) -> tuple[float, float, float]:
         return *self.project(AXLE_TO_LIDAR, 0), self.yaw
+
+
+class LapLine:
+    def __init__(self, path: Path):
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                stations, x, y, yaw, bends = (np.asarray(data[name], dtype=float) for name in
+                                              ("s_m", "x_m", "y_m", "yaw_rad", "curvature_m_inv"))
+                length = float(data["lap_length_m"].item())
+        except KeyError as error:
+            raise ValueError("The fitted lap line is missing samples") from error
+        if (stations.ndim != 1 or stations.size < 3 or
+                any(values.shape != stations.shape for values in (x, y, yaw, bends)) or
+                not np.isfinite(np.stack((stations, x, y, yaw, bends))).all() or not math.isfinite(length)):
+            raise ValueError("Invalid lap line samples")
+        steps = np.diff(np.r_[stations, length]) * 1000
+        self.xy = np.column_stack((x, y)) * 1000
+        distances = np.linalg.norm(np.diff(np.vstack((self.xy, self.xy[:1])), axis=0), axis=1)
+        winding = float(np.sum(np.diff(np.unwrap(np.r_[yaw, yaw[0]]))))
+        if (stations[0] != 0 or np.any((steps <= 0) | (steps > CELL_MM)) or np.any(distances > CELL_MM)
+                or not math.isclose(abs(winding), math.tau)):
+            raise ValueError("The lap line must be a densely sampled closed loop")
+        self.start = Pose(*self.xy[0], yaw[0])
+        self.direction = 1 if winding > 0 else -1
+        self.stations, self.yaw, self.length = stations * 1000, yaw, length * 1000
+        self.bends = bends / 1000
+        self.preview_stations = np.r_[self.stations, self.stations + self.length].tolist()
+        self.preview_curvatures = np.abs(np.r_[self.bends, self.bends]).tolist()
+
+    def peak_steering(self, radii: tuple[float, float]) -> float:
+        return float(np.max(np.where(self.bends > 0, self.bends * radii[0], -self.bends * radii[1])))
+
+    def clears(self, grid: "Map") -> bool:
+        return all(grid.clear(Pose(*point, yaw)) for point, yaw in zip(self.xy, self.yaw))
+
+    def track(self, pose: Pose, radii: tuple[float, float]) -> tuple[float, float, float, int]:
+        relative = self.xy - (pose.x, pose.y)
+        angle = (self.yaw - pose.yaw + math.pi) % math.tau - math.pi
+        nearest = int(np.argmin((relative**2).sum(axis=1) + (100 * angle)**2))
+        ahead = int(np.searchsorted(self.stations, (self.stations[nearest] + 320) % self.length)) % len(self.xy)
+        dx, dy = relative[ahead]
+        distance_squared = float(dx*dx + dy*dy)
+        if distance_squared == 0:
+            raise ValueError("The lap line has no point ahead of the chassis")
+        bend = 2 * (math.cos(pose.yaw) * dy - math.sin(pose.yaw) * dx) / distance_squared
+        steer = float(np.clip(-bend * radii[0 if bend > 0 else 1], -1, 1))
+        return steer, float(np.linalg.norm(relative[nearest])), abs(float(angle[nearest])), nearest
 
 
 def move(pose: Pose, travel_mm: float, steer: float, radii=TURN_RADII) -> Pose:

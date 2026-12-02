@@ -48,7 +48,7 @@ class SpeedCalibration:
     chassis_signature: tuple[Path, str] | None = None
 
     @classmethod
-    def load(cls, path: Path, chassis: Path, max_target: float):
+    def load(cls, path: Path, chassis: Path, max_target: float, *, mapped_line: bool = False):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             digest = sha256(chassis.read_bytes()).hexdigest()
@@ -58,14 +58,16 @@ class SpeedCalibration:
             for row in data["bands"]:
                 target = row["target_cnt_s"]
                 peak, coast, radius = (row[key] for key in ("peak_cnt_s", "coast_mm", "min_turn_radius_mm"))
-                if (type(target) is not int or not (500 <= target <= 1500 or target == HIGH_RATE)
+                high_target = 3000 if mapped_line else HIGH_RATE
+                if (type(target) is not int or not (500 <= target <= 1500 or HIGH_RATE <= target <= high_target)
                         or target > max_target
                         or not all(type(value) in (int, float) and math.isfinite(value) for value in (peak, coast, radius))
                         or peak < target or coast < 0 or radius < 1):
                     raise ValueError("Invalid measured speed band")
                 limit = 1 / radius
-                band = SpeedBand(target, peak, max(coast, FORWARD_COAST_MM),
-                                 min(limit, HIGH_CURVATURE) if target == HIGH_RATE else limit)
+                if target == HIGH_RATE and not mapped_line:
+                    limit = min(limit, HIGH_CURVATURE)
+                band = SpeedBand(target, peak, max(coast, FORWARD_COAST_MM), limit)
                 if band.stopping > MAX_STOP_SWEEP_MM:
                     raise ValueError("The measured stopping distance exceeds the LiDAR planning horizon")
                 bands.append(band)

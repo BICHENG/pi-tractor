@@ -18,11 +18,11 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, Registration, move, plan, scan_points
+    from course_map import CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
-    from lidar_nav import CourseEvidence, NoForwardArc, drive_laps, local_drive, recover_lane, start_on_straight, wall_steer
+    from lidar_nav import CourseEvidence, NoForwardArc, drive_laps, line_command, local_drive, recover_lane, start_on_straight, wall_steer
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
@@ -107,7 +107,7 @@ class LidarNavigationTest(unittest.TestCase):
             gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
                                       reply_json=lambda reply: reply)
             args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark=mode, direction="ccw",
-                                   laps=3, seconds=10, speed_calibration=None, speed=530)
+                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None)
             with patch("course_benchmark.Queue", return_value=Queue()):
                 benchmark = CourseBenchmark(root / "runs", args.map, mode, execute=True)
             with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
@@ -141,6 +141,22 @@ class LidarNavigationTest(unittest.TestCase):
         runner.feasible.return_value = False
         with self.assertRaises(TrialBlocked):
             local_drive(runner, points, 0, state, time.monotonic() + .15, None)
+
+    def test_fitted_line_tracks_through_the_start_and_sets_speed_from_curvature(self):
+        angle = np.linspace(0, math.tau, 720, endpoint=False)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "line.npz"
+            np.savez(path, s_m=angle, x_m=np.cos(angle), y_m=np.sin(angle),
+                     yaw_rad=angle + math.pi / 2, curvature_m_inv=np.ones_like(angle), lap_length_m=math.tau)
+            line = LapLine(path)
+        calibration = SpeedCalibration((SpeedBand(1000, 1500, 55, 1 / 345),
+                                        SpeedBand(2000, 2350, 125, 1 / 850),
+                                        SpeedBand(2500, 3050, 125, 1 / 1200)))
+        runner = Mock(pose=Pose(*line.xy[-1], line.yaw[-1]), radii=TURN_RADII)
+        steer, cross_track, heading, target = line_command(line, runner, calibration)
+        self.assertAlmostEqual(steer, -.345)
+        self.assertAlmostEqual(line.peak_steering(TURN_RADII), .345)
+        self.assertEqual((cross_track, heading, target), (0, 0, 2000))
 
     def test_slanted_wall_still_calls_for_a_turn(self):
         scan = {"course": {"right": None, "segments": [[150, -400, 550, 400]]}}
@@ -513,6 +529,8 @@ class LidarNavigationTest(unittest.TestCase):
             ]}), encoding="utf-8")
             calibration = SpeedCalibration.load(profile, chassis, 5000)
             self.assertEqual(calibration.bands[-1].curvature, 1 / 2500)
+            self.assertEqual(SpeedCalibration.load(profile, chassis, 5000, mapped_line=True).bands[-1].curvature,
+                             1 / 500)
             with self.assertRaisesRegex(ValueError, "outside the measured calibration"):
                 calibration.current_limits(2300, 2000)
             chassis.write_bytes(b"[drive.pid]\nkp = 0.8\n")

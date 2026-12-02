@@ -20,10 +20,14 @@ from pathlib import Path
 import sys
 import time
 
-mode = sys.argv[3]
-assert sys.argv[1:] == {
+mode = sys.argv[3] if '--line' not in sys.argv else 'mapped'
+arguments = sys.argv[1:]
+if mode == 'mapped':
+    arguments[-1] = str(Path(arguments[-1]).resolve())
+assert arguments == {
     'fixed': ['--execute', '--benchmark', 'fixed', '--speed', '1000'],
     'rolling': ['--execute', '--benchmark', 'rolling'],
+    'mapped': ['--execute', '--benchmark', 'rolling', '--line', str(Path.cwd() / 'open-line.npz')],
 }[mode]
 run = Path('runs') / f'{mode}-fixture'
 run.mkdir(parents=True)
@@ -52,6 +56,7 @@ class LidarLapEntryTest(unittest.TestCase):
         script.parent.mkdir()
         script.write_text(FIXTURE, encoding="utf-8")
         self.server = WebSocketServer("127.0.0.1", 0, Path("unused"), self.root / "webui", ROOT / "config/chassis.ini")
+        self.server.lidar_lap.open_line = self.root / "open-line.npz"
 
     def request(self, method="GET", origin="http://board", *, mode=None):
         headers = {"Origin": origin}
@@ -98,6 +103,16 @@ class LidarLapEntryTest(unittest.TestCase):
         self.assertEqual(self.request("POST", mode="open")[1]["mode"], "open")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "open")
         self.wait_for("run_id", "fixed-fixture")
+        (self.root / "finish").touch()
+        self.wait_for("status", "lap_completed")
+        self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")
+        self.wait_for("run_id", "rolling-fixture")
+        self.wait_for("status", "lap_completed")
+
+    def test_open_button_uses_configured_line_but_obstacle_button_uses_live_navigation(self):
+        self.server.lidar_lap.open_line.touch()
+        self.assertEqual(self.request("POST", mode="open")[1]["mode"], "open")
+        self.wait_for("run_id", "mapped-fixture")
         (self.root / "finish").touch()
         self.wait_for("status", "lap_completed")
         self.assertEqual(self.request("POST", mode="obstacle")[1]["mode"], "obstacle")

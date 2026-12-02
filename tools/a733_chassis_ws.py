@@ -708,6 +708,7 @@ class LidarPreview:
 class LidarLapRun:
     def __init__(self, program: Path) -> None:
         self.program = program.resolve()
+        self.open_line = LIDAR_MAP_FILES[-1].with_name("open-line.npz")
         self.lock = threading.Lock()
         self.process: subprocess.Popen[str] | None = None
         self.info: dict[str, Any] = {"status": "idle"}
@@ -726,9 +727,12 @@ class LidarLapRun:
             if not self.program.is_file():
                 return {"status": "unavailable", "available": False}
             app = self.program.parent.parent
+            arguments = LIDAR_LAP_ARGUMENTS[mode]
+            if mode == "open" and self.open_line.is_file():
+                arguments = ("--benchmark", "rolling", "--line", str(self.open_line))
             try:
                 process = subprocess.Popen(
-                    [sys.executable, "-u", str(self.program), "--execute", *LIDAR_LAP_ARGUMENTS[mode]],
+                    [sys.executable, "-u", str(self.program), "--execute", *arguments],
                     cwd=app, env={**os.environ, "PYTHONPATH": str(app)},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                 )

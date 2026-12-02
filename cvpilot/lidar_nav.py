@@ -16,9 +16,10 @@ import cv2
 import numpy as np
 
 from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, read_events
-from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Registration, arc_offsets,
+from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, LapLine, Map, Pose, Registration, arc_offsets,
                         assemble, move, scan_points, yaw_delta)
-from course_speed import COUNTS_PER_MM, DEFAULT_CALIBRATION, FORWARD_COAST_MM, SpeedCalibration, curvature, stopping_distance
+from course_speed import (COUNTS_PER_MM, DEFAULT_CALIBRATION, FORWARD_COAST_MM, SpeedCalibration, curvature,
+                          route_curvature, stopping_distance)
 from course_trial import OUTER_OFFSET_MM, SCAN_DEADLINE_S, TrialBlocked, fetch_scan, front_wall, outer_lane, stationary
 from mapped_course import FORWARD_RATE, LIVE_CLEARANCE_MM, FieldRun, live_arc_clear, record
 
@@ -446,6 +447,17 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
     raise NoForwardArc("No forward arc with verified braking clearance")
 
 
+def line_command(line: LapLine, runner: FieldRun, calibration: SpeedCalibration):
+    desired, lateral, heading, station = line.track(runner.pose, runner.radii)
+    if lateral > 105:
+        raise TrialBlocked("The chassis left the verified lap line")
+    bands = calibration.bands
+    ceiling = next((band.target for band in reversed(bands[1:])
+                    if route_curvature(line.preview_stations, line.preview_curvatures, station, band.preview)
+                    <= band.curvature), bands[0].target)
+    return desired, lateral, math.degrees(heading), ceiling
+
+
 def drive_laps(args, benchmark: CourseBenchmark) -> int:
     from a733_chassis_ws import DEFAULT_CONFIG, daemon_request, reply_json
 
@@ -462,26 +474,54 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     points, state = runner.settle(initial=True, require_clear=False)
     if state["count"] != initial["count"] or not stationary(state):
         raise TrialBlocked("The chassis moved during LiDAR startup")
-    home = runner.pose
+    start_pose = runner.pose
+    line = None
+    if args.line is not None:
+        if not args.map.is_file():
+            raise TrialBlocked("A fitted lap line requires its saved map")
+        data = args.line.read_bytes()
+        stored_line = benchmark.directory / "line.npz"
+        stored_line.write_bytes(data)
+        benchmark.metadata["line_sha256"] = sha256(data).hexdigest()
+        line = LapLine(stored_line)
+        benchmark.metadata["line_nominal_peak_steer"] = peak_steer = line.peak_steering(runner.radii)
+        if peak_steer > 1.001:
+            raise TrialBlocked("The lap line curvature exceeds the chassis steering range")
+        grid = slam.grid
+        if not line.clears(Map(grid.free, grid.occupied, grid.origin, margin=35)):
+            raise TrialBlocked("The fitted lap line does not clear the current map")
+    home = start_pose if line is None else line.start
     laps = Laps(home, 1 if args.direction == "ccw" else -1, args.laps)
+    laps.previous = start_pose
+    laps.trace[0] = [start_pose.x, start_pose.y, start_pose.yaw]
+    if line is not None and (line.direction != laps.direction or not laps.at_home(start_pose)):
+        raise TrialBlocked("The chassis must face the fitted line from its straight start")
     if not start_on_straight(runner.scan, laps.direction, runner.radii):
         raise TrialBlocked("The start and finish need a straight section")
-    start_evidence = CourseEvidence()
-    start_evidence.observe(home, [scan_points(scan) for scan in scans])
-    start_registration = Registration(start_evidence.grid())
-    benchmark.metadata.update(start_pose=[home.x, home.y, home.yaw], target_laps=args.laps, direction=args.direction,
+    start_registration = None
+    if line is None:
+        start_evidence = CourseEvidence()
+        start_evidence.observe(start_pose, [scan_points(scan) for scan in scans])
+        start_registration = Registration(start_evidence.grid())
+    benchmark.metadata.update(start_pose=laps.trace[0], target_laps=args.laps, direction=args.direction,
                               target_rate_cnt_s=args.speed,
                               chassis_sha256=sha256(DEFAULT_CONFIG.read_bytes()).hexdigest())
-    desired = wall_steer(runner.scan, laps.direction, runner.radii)
     calibration = None
-    if args.benchmark == "rolling" and (args.speed_calibration or DEFAULT_CALIBRATION.is_file()):
-        source = args.speed_calibration or DEFAULT_CALIBRATION
+    source = args.speed_calibration or (DEFAULT_CALIBRATION if line is None else args.line.with_suffix(".json"))
+    if args.benchmark == "rolling" and (args.speed_calibration or line is not None or source.is_file()):
         stored = benchmark.directory / "speed-calibration.json"
         data = source.read_bytes()
         stored.write_bytes(data)
         benchmark.metadata["speed_calibration_sha256"] = sha256(data).hexdigest()
-        calibration = SpeedCalibration.load(stored, DEFAULT_CONFIG, runner.max_rate)
-    local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed)
+        calibration = SpeedCalibration.load(stored, DEFAULT_CONFIG, runner.max_rate, mapped_line=line is not None)
+    if line is None:
+        desired = wall_steer(runner.scan, laps.direction, runner.radii)
+        local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed)
+    else:
+        desired, lateral, heading, ceiling = line_command(line, runner, calibration)
+        benchmark.metadata["target_rate_cnt_s"] = calibration.bands[-1].target
+        local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed,
+                    lateral_error_mm=lateral, heading_error=math.radians(heading), speed_ceiling=ceiling)
     if not args.execute:
         benchmark.finish("verified_departure", parked=True, laps=0)
         return 0
@@ -494,7 +534,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
     last_crossing = None
     parked = False
     views = []
-    last_view = home
+    last_view = start_pose
     recent_scans = deque(maxlen=5)
     path_scans = deque(maxlen=24)
     recovery_used = False
@@ -506,7 +546,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             raise TrialBlocked("The chassis moved after the departure check")
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
-            result = runner.next_scan(min(deadline, time.monotonic() + .24), require_clear=False, allow_unlocalized=True)
+            result = runner.next_scan(min(deadline, time.monotonic() + .24), require_clear=False,
+                                      allow_unlocalized=line is None)
             if result is None:
                 raise TrialBlocked("Fresh LiDAR sweeps timed out")
             points, state, valid = result
@@ -519,7 +560,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                 raise TrialBlocked("The chassis stopped before the last lap")
             crossing = laps.observe(pose)
             if crossing is not None and last_crossing is not None and previous_ns < stamp:
-                match = start_registration.locate(points, pose)
+                match = (pose, runner.registration_error_mm) if start_registration is None else start_registration.locate(points, pose)
                 if match is not None and laps.at_home(match[0]):
                     crossing_ns = previous_ns + round(crossing * (stamp - previous_ns))
                     duration = round((crossing_ns - last_crossing) / 1e6, 3)
@@ -532,29 +573,34 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                         status, reason = "lap_completed", None
                         break
             previous_ns = stamp
-            desired = wall_steer(runner.scan, laps.direction, runner.radii)
-            slow = abs(desired) > .65
-            speed_ceiling = math.inf
-            course = runner.scan["course"]
-            outer_wall = course.get("right" if laps.direction > 0 else "left")
-            lateral = abs(outer_wall["mm"] - OUTER_OFFSET_MM) if outer_wall else None
-            heading = abs(outer_wall["heading_deg"]) if outer_wall else None
+            if line is None:
+                desired = wall_steer(runner.scan, laps.direction, runner.radii)
+                slow = abs(desired) > .65
+                speed_ceiling = math.inf
+                course = runner.scan["course"]
+                outer_wall = course.get("right" if laps.direction > 0 else "left")
+                lateral = abs(outer_wall["mm"] - OUTER_OFFSET_MM) if outer_wall else None
+                heading = abs(outer_wall["heading_deg"]) if outer_wall else None
+            else:
+                desired, lateral, heading, speed_ceiling = line_command(line, runner, calibration)
+                slow = False
             benchmark.emit("tracking", lateral_error_mm=lateral, heading_error_deg=heading,
                            speed_error_cnt_s=abs(state["measured_encoder_rate"] - state["target_encoder_rate"]))
             if calibration is not None:
                 calibration.check_chassis()
-                ahead = front_wall(course["segments"], max_slope=1.15)
-                if ahead is not None:
-                    slow |= ahead < turn_entry_mm(laps.direction, runner.radii) + TURN_BLEND_MM + calibration.bands[-1].preview
-                if slow and calibration.bands[-1].target > 1000:
-                    speed_ceiling, slow = 1000, False
-                stop_approach = math.hypot(pose.x - home.x, pose.y - home.y) < calibration.bands[-1].preview + 150
-                slow |= len(laps.times) == laps.target - 1 and laps.turned > 5 and stop_approach
+                if line is None:
+                    ahead = front_wall(course["segments"], max_slope=1.15)
+                    if ahead is not None:
+                        slow |= ahead < turn_entry_mm(laps.direction, runner.radii) + TURN_BLEND_MM + calibration.bands[-1].preview
+                    if slow and calibration.bands[-1].target > 1000:
+                        speed_ceiling, slow = 1000, False
+                    stop_approach = math.hypot(pose.x - home.x, pose.y - home.y) < calibration.bands[-1].preview + 150
+                    slow |= len(laps.times) == laps.target - 1 and laps.turned > 5 and stop_approach
             started = time.monotonic_ns()
             recent = relative_views(relative_pose, recent_scans, stamp - 1_200_000_000, stamp)
             if not recent_scans or stamp - recent_scans[-1][0] >= 185_000_000:
                 recent_scans.append((stamp, relative_pose, points))
-            if (args.benchmark == "rolling" and runner.scan.get("scan_monotonic_ns") and runner.registration_valid
+            if (line is None and args.benchmark == "rolling" and runner.scan.get("scan_monotonic_ns") and runner.registration_valid
                     and runner.registration_error_mm <= 25):
                 path_scans.append((stamp, pose, points))
             source = "rolling"
@@ -565,7 +611,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                                                  heading_error=math.inf if heading is None else math.radians(heading),
                                                  speed_ceiling=speed_ceiling)
             except NoForwardArc:
-                if args.benchmark != "rolling" or recovery_used or last_crossing is None:
+                if line is not None or args.benchmark != "rolling" or recovery_used or last_crossing is None:
                     raise
                 recovery_used = True
                 travel = PREVIEW_MM
@@ -612,7 +658,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             status, reason = "blocked", str(error)
         finally:
             runner.release()
-    if status == "lap_completed" and (not parked or not laps.at_home(runner.pose)):
+    if status == "lap_completed" and (not parked or not laps.at_home(runner.pose) or
+                                     (line is not None and not start_on_straight(runner.scan, laps.direction, runner.radii))):
         status, reason = "blocked", "The chassis did not stop in the start area"
     if status == "lap_completed":
         benchmark.emit("finish_confirmation", count=state["count"],
@@ -675,6 +722,7 @@ def main() -> int:
     parser.add_argument("--benchmark", choices=MODES, default="fixed")
     parser.add_argument("--benchmark-directory", type=Path, default=BENCHMARK_DIRECTORY)
     parser.add_argument("--speed-calibration", type=Path)
+    parser.add_argument("--line", type=Path, help="Use a fitted lap line and its adjacent speed calibration")
     parser.add_argument("--replay", type=Path)
     parser.add_argument("--output", type=Path, help="Save the replayed map")
     args = parser.parse_args()
@@ -684,6 +732,8 @@ def main() -> int:
         parser.error("A run needs a positive lap count and time limit")
     if not 0 < args.speed <= 1000:
         parser.error("A fixed encoder target must be between 1 and 1000 cnt/s")
+    if args.line is not None and args.benchmark != "rolling":
+        parser.error("--line requires --benchmark rolling")
     import fcntl
 
     with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:

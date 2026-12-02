@@ -41,9 +41,14 @@ LIDAR_PREVIEW_HEADER = struct.Struct("<4sQHHH")
 LIDAR_PREVIEW_POINT = struct.Struct("<HH")
 LIDAR_COURSE_PROTOCOL = "pi-tractor-course-v1"
 LIDAR_MAP_FILES = (Path("/run/pi-tractor-lidar-map.json"), Path("/var/lib/pi-tractor/course/latest-map.json"))
+LIDAR_LAP_ARGUMENTS = {
+    "open": ("--benchmark", "fixed", "--speed", "1000"),
+    "obstacle": ("--benchmark", "rolling"),
+}
 HTTP_REASONS = {
     200: "OK",
     204: "No Content",
+    400: "Bad Request",
     403: "Forbidden",
     404: "Not Found",
     405: "Method Not Allowed",
@@ -714,7 +719,7 @@ class LidarLapRun:
         with self.lock:
             return self._view()
 
-    def start(self) -> dict[str, Any]:
+    def start(self, mode: str) -> dict[str, Any]:
         with self.lock:
             if self.process is not None:
                 return self._view()
@@ -723,7 +728,7 @@ class LidarLapRun:
             app = self.program.parent.parent
             try:
                 process = subprocess.Popen(
-                    [sys.executable, "-u", str(self.program), "--execute", "--benchmark", "rolling"],
+                    [sys.executable, "-u", str(self.program), "--execute", *LIDAR_LAP_ARGUMENTS[mode]],
                     cwd=app, env={**os.environ, "PYTHONPATH": str(app)},
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
                 )
@@ -731,7 +736,7 @@ class LidarLapRun:
                 self.info = {"status": "blocked", "reason": "Could not launch LiDAR navigation"}
                 return self._view()
             self.process = process
-            self.info = {"status": "active"}
+            self.info = {"status": "active", "mode": mode}
             threading.Thread(target=self._collect, args=(process,), daemon=True).start()
             return self._view()
 
@@ -936,7 +941,14 @@ class WebSocketServer:
                 if not host or headers.get("origin") not in (f"http://{host}", f"https://{host}"):
                     conn.sendall(http_response(403, b"origin not allowed\n", method=method))
                     return
-                run = self.lidar_lap.start() if method == "POST" else self.lidar_lap.stop()
+            if method == "POST":
+                mode = headers.get("x-pi-tractor-lidar-mode", "obstacle")
+                if mode not in LIDAR_LAP_ARGUMENTS:
+                    conn.sendall(http_response(400, b"unknown LiDAR lap mode\n", method=method))
+                    return
+                run = self.lidar_lap.start(mode)
+            elif method == "DELETE":
+                run = self.lidar_lap.stop()
             elif method in ("GET", "HEAD"):
                 run = self.lidar_lap.status()
             else:

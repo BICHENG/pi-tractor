@@ -300,6 +300,10 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
       <div class="row"><h2>LiDAR 场地地图</h2><span id="lidarMapStatus" class="pill" role="status">等待地图</span></div>
       <div class="row">
         <span id="lidarMapProgress" class="lidar-stat"></span>
+        <select id="lidarLapMode" aria-label="绕圈模式" disabled>
+          <option value="open">开放测试（定速 1000）</option>
+          <option value="obstacle">避障测试（自动调速）</option>
+        </select>
         <button id="lidarLapAction" type="button" class="selected" disabled>开始三圈</button>
       </div>
     </div>
@@ -1194,6 +1198,9 @@ function setLidarMapStatus(state){
 }
 function updateLidarLapAction(){
   const active = lidarLapState?.status === "active", stopping = lidarLapState?.status === "stopping";
+  const mode = $("lidarLapMode");
+  mode.disabled = Boolean(lidarLapCommand || active || stopping || !lidarLapState?.available);
+  if((active || stopping) && lidarLapState.mode) mode.value = lidarLapState.mode;
   const button = $("lidarLapAction");
   button.textContent = stopping ? "停车中" : active ? "停车" : "开始三圈";
   button.className = active || stopping ? "stop" : "selected";
@@ -1221,12 +1228,13 @@ async function commandLidarLap(method, quiet=false){
   }
   lidarLapVersion++;
   lidarLapError = "";
+  const headers = method === "POST" ? {"X-Pi-Tractor-Lidar-Mode": $("lidarLapMode").value} : {};
   const command = (async () => {
     if(method === "POST"){
       if(controlState === "auto") sendCv({pilot_mode:"semi", manual_target_cnt_s:0});
       await setControlState("off");
     }
-    const response = await fetch("/lidar/run", {method, signal:AbortSignal.timeout(2500)});
+    const response = await fetch("/lidar/run", {method, headers, signal:AbortSignal.timeout(2500)});
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
     lidarLapState = await response.json();
   })().catch(() => {

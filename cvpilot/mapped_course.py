@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Execute one mapped pillar passage with at most one reserved reverse stroke."""
+
+from __future__ import annotations
+
+import argparse
+from configparser import ConfigParser
+import json
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+
+from course_map import (AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Map, Passage, Pose, Registration,
+                        move, plan, scan_points, yaw_delta)
+from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
+
+COUNTS_PER_MM = 4.85
+FORWARD_RATE = 530
+REVERSE_RATE = 820
+REVERSE_COMMAND_S = 0.65
+REVERSE_DISTANCE_MM = 135
+
+
+def record(event: str, **values) -> None:
+    print(json.dumps({"event": event, **values}), flush=True)
+
+
+def live_arc_clear(points: np.ndarray, length: float, steer: float, radii) -> bool:
+    start = Pose(-AXLE_TO_LIDAR, 0, 0)
+    rear, front, side = BODY_MM
+    for sample in np.linspace(0, length, 7):
+        pose = move(start, sample, steer, radii)
+        x, y, angle = pose.lidar()
+        a, b = math.cos(angle), math.sin(angle)
+        shifted = points - (x, y)
+        along = a * shifted[:, 0] + b * shifted[:, 1]
+        across = -b * shifted[:, 0] + a * shifted[:, 1]
+        inside = ((rear - AXLE_TO_LIDAR <= along) & (along <= front - AXLE_TO_LIDAR)
+                  & (np.abs(across) <= side))
+        if inside.any():
+            return False
+    return True
+
+
+def choose_path(grid: Map, pose: Pose, passage: Passage, reverse_mm: int, radii=TURN_RADII):
+    steps = (80, 64, 48, 32) if reverse_mm else (52, 48, 64, 36, 80)
+    for step in steps:
+        path, _ = plan(grid, pose, passage, reverse_mm=reverse_mm, step_mm=step, radii=radii)
+        if path:
+            return path
+    raise TrialBlocked("No complete mapped route at the current pose")
+
+
+def verify_reverse_exit(grid: Map, start: Pose, passage: Passage, primitive, radii) -> None:
+    # Both brake travel and the measured curvature vary between strokes.
+    for scale in (.9, 1.0, 1.12):
+        reverse_radii = tuple(radius * scale for radius in REVERSE_RADII)
+        for travel in (primitive.travel + 12, primitive.travel - 9):
+            if not grid.arc_clear(start, travel, primitive.steer, passage, reverse_radii):
+                raise TrialBlocked("Reverse stopping envelope intersects the map")
+            stopped = move(start, travel, primitive.steer, reverse_radii)
+            choose_path(grid, stopped, passage, 0, (radii[0] + 15, radii[1] + 20))
+
+
+class FieldRun:
+    def __init__(self, grid: Map, passage: Passage, radii=TURN_RADII):
+        from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
+        from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
+
+        self.grid, self.passage = grid, passage
+        self.registration = Registration(grid)
+        self.control = VehicleIO(control_priority=FIELD_CONTROL_PRIORITY)
+        self.state = lambda: json.loads(reply_json(daemon_request("state")))
+        self.ws_frame, self.ws_recv = ws_frame, ws_recv
+        self.pose = Pose(-AXLE_TO_LIDAR, 0, 0)
+        self.radii = radii
+        self.seq = -1
+        self.count = 0
+        self.previous_steer = 0.0
+        self.initial = self.state()
+        self.claimed = False
+        if self.control.config.get("websocket_url", DEFAULT_WS_URL) != DEFAULT_WS_URL:
+            raise TrialBlocked("Mapped trials require the local chassis endpoint")
+        self.max_rate = float(self.control.config.get("max_target_cnt_s", DEFAULT_MAX_TARGET_CNT_S))
+        if not math.isfinite(self.max_rate) or self.max_rate < REVERSE_RATE:
+            raise TrialBlocked("Configured encoder rate is below the trial rate")
+        config = ConfigParser(interpolation=None)
+        config.read(DEFAULT_CONFIG)
+        servo = config["pwm.steering"]
+        self.steering_limits = {
+            "gamma": servo.getfloat("steering_gamma"), "left_raw": servo.getfloat("steering_left_limit"),
+            "right_raw": servo.getfloat("steering_right_limit"), "reverse": servo.getboolean("steering_direction_revert"),
+        }
+
+    def next_scan(self, deadline: float) -> tuple[np.ndarray, dict, float] | None:
+        while time.monotonic() < deadline:
+            scan, valid_until = fetch_scan()
+            if not scan or scan["sequence"] == self.seq:
+                time.sleep(.012)
+                continue
+            self.seq = scan["sequence"]
+            state = self.state()
+            for field in ("aux_button_seq", "aux_sensor_done_seq"):
+                if state[field] != self.initial[field]:
+                    raise TrialBlocked("A local stop input changed")
+            rate = float(state["measured_encoder_rate"]) / COUNTS_PER_MM
+            delta = (state["count"] - self.count) / COUNTS_PER_MM
+            radii = REVERSE_RADII if delta < 0 or rate < 0 else self.radii
+            guess = move(self.pose, delta, self.previous_steer, radii)
+            points = scan_points(scan, rate, self.previous_steer, radii)
+            match = self.registration.locate(points, guess)
+            if match is None or not self.grid.clear(match[0]) or not self.passage.allows(match[0]):
+                raise TrialBlocked("Live LiDAR could not establish a clear map pose")
+            self.pose, error = match
+            self.count = state["count"]
+            return points, state, valid_until
+        return None
+
+    def lock(self) -> None:
+        self.control._connect()
+        self.claimed = bool(self.control.state.get("control_owner"))
+        if not self.claimed:
+            raise TrialBlocked("Another operator holds the chassis lease")
+
+    def halt(self) -> None:
+        if not self.claimed or self.control.sock is None:
+            return
+        self.control.sock.sendall(self.ws_frame({"steering": 0, "target_encoder_rate": 0}))
+        reply = self.ws_recv(self.control.sock)
+        if not reply.get("control_owner") or reply.get("target_encoder_rate") != 0:
+            raise TrialBlocked("Chassis did not acknowledge zero output")
+
+    def release(self) -> None:
+        try:
+            if self.claimed and self.control.sock is not None:
+                self.control.sock.sendall(self.ws_frame({"stop": True}))
+                self.ws_recv(self.control.sock)
+        finally:
+            self.control.stop()
+            self.claimed = False
+
+    def settle(self, *, initial: bool = False) -> tuple[np.ndarray, dict]:
+        start = time.monotonic()
+        deadline = start + (4 if initial else 2)
+        stable = []
+        while time.monotonic() < deadline:
+            result = self.next_scan(deadline)
+            if result is None:
+                break
+            points, state, _ = result
+            if not stationary(state):
+                stable.clear()
+                continue
+            stable.append((self.pose, state["count"]))
+            needed = 16 if initial else 5
+            if len(stable) >= needed:
+                x0, c0 = stable[-needed]
+                if all(math.hypot(p.x - x0.x, p.y - x0.y) <= 15
+                       and abs(yaw_delta(p.yaw, x0.yaw)) <= math.radians(2.5) and c == c0
+                       for p, c in stable[-needed:]):
+                    poses = [item[0] for item in stable[-needed:]]
+                    self.pose = Pose(sum(p.x for p in poses) / needed,
+                                     sum(p.y for p in poses) / needed,
+                                     x0.yaw + sum(yaw_delta(p.yaw, x0.yaw) for p in poses) / needed)
+                    record("map_pose", x=round(self.pose.x), y=round(self.pose.y),
+                           yaw=round(math.degrees(self.pose.yaw), 1), count=state["count"])
+                    self.previous_steer = 0.0
+                    return points, state
+                stable.pop(0)
+        raise TrialBlocked("The parked pose is unstable")
+
+    def drive(self, steer: float, rate: float, valid_until: float) -> None:
+        request = steering_request(steer, **self.steering_limits)
+        action = self.control.set_control(request, rate * 100 / self.max_rate, valid_until=valid_until)
+        if action.expired or self.control.command_feedback is None:
+            raise TrialBlocked("Drive deadline expired or the control lease was revoked")
+        self.previous_steer = steer
+
+    def feasible(self, points, travel, steer) -> bool:
+        radii = REVERSE_RADII if travel < 0 else self.radii
+        return (self.grid.arc_clear(self.pose, travel, steer, self.passage, radii)
+                and live_arc_clear(points, travel, steer, radii))
+
+    def reverse(self, primitive) -> None:
+        if primitive.travel >= 0 or abs(primitive.travel) > REVERSE_DISTANCE_MM:
+            raise TrialBlocked("Reverse primitive exceeds its distance budget")
+        points, state = self.settle()
+        verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii)
+        length = abs(primitive.travel)
+        for scale in (.86, 1.0, 1.23):
+            estimate = tuple(radius * scale for radius in REVERSE_RADII)
+            if not self.grid.arc_clear(self.pose, -(length + 9), primitive.steer, self.passage, estimate):
+                raise TrialBlocked("Full reverse sweep is blocked on the map")
+            if not live_arc_clear(points, -(length + 9), primitive.steer, estimate):
+                raise TrialBlocked("Live LiDAR blocks the reverse sweep")
+        origin = state["count"]
+        start = time.monotonic()
+        expires = start + REVERSE_COMMAND_S
+        actual = 0.0
+        record("reverse_begin", planned_mm=length, maximum_command_s=REVERSE_COMMAND_S)
+        try:
+            while time.monotonic() < expires:
+                result = self.next_scan(min(expires, time.monotonic() + .145))
+                if result is None:
+                    break
+                points, state, valid = result
+                actual = (origin - state["count"]) / COUNTS_PER_MM
+                if actual < -8:
+                    raise TrialBlocked("The encoder did not follow reverse")
+                if actual >= length - 9:
+                    break
+                lookahead = min(78, max(35, length + 10 - actual))
+                if not self.feasible(points, -lookahead, primitive.steer):
+                    record("reverse_interrupted", reason="Live clearance changed")
+                    break
+                self.drive(primitive.steer, -REVERSE_RATE, min(valid, expires))
+        finally:
+            self.halt()
+        elapsed = time.monotonic() - start
+        _, final = self.settle()
+        record("reverse_stopped", commanded_s=round(elapsed, 3),
+               travel_mm=round((origin - final["count"]) / COUNTS_PER_MM),
+               stopped=stationary(final))
+
+    def follow(self, path) -> None:
+        samples = [self.pose]
+        commands = [path[0].steer]
+        for primitive in path:
+            base = samples[-1]
+            for distance in np.linspace(0, primitive.travel, 9)[1:]:
+                samples.append(move(base, float(distance), primitive.steer, self.radii))
+                commands.append(primitive.steer)
+        index, cycles = 0, 0
+        deadline = time.monotonic() + 32
+        try:
+            while time.monotonic() < deadline:
+                result = self.next_scan(time.monotonic() + .15)
+                if result is None:
+                    raise TrialBlocked("LiDAR sweeps timed out")
+                points, _, valid = result
+                if self.passage.reached(self.pose):
+                    return
+                x, y = self.pose.x, self.pose.y
+                index = min(range(index, min(index + 11, len(samples))),
+                            key=lambda i: ((samples[i].x - x)**2 + (samples[i].y - y)**2
+                                           + (80*yaw_delta(samples[i].yaw, self.pose.yaw))**2))
+                closest = samples[index]
+                if math.hypot(closest.x - x, closest.y - y) > 32:
+                    raise TrialBlocked("Tracking diverged from the mapped route")
+                aim = samples[min(index + 7, len(samples) - 1)]
+                a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
+                dx, dy = aim.x - x, aim.y - y
+                along, across = a * dx + b * dy, -b * dx + a * dy
+                if along <= 12:
+                    raise TrialBlocked("The next mapped waypoint is behind the rear axle")
+                radius = self.radii[0] if across > 0 else self.radii[1]
+                pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
+                scheduled = commands[min(index + 2, len(commands) - 1)]
+                travel = min(55, math.hypot(dx, dy))
+                options = []
+                for candidate in (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1):
+                    if not self.feasible(points, max(48, travel), candidate):
+                        continue
+                    expected = move(self.pose, travel, candidate, self.radii)
+                    alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
+                    cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
+                            + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
+                    options.append((cost, candidate))
+                if not options:
+                    raise TrialBlocked("Live clearance requires a new forward path")
+                steering = min(options)[1]
+                self.drive(steering, FORWARD_RATE, valid)
+                cycles += 1
+                if cycles == 1 or cycles % 5 == 0:
+                    record("forward", x=round(x), y=round(y),
+                           yaw=round(math.degrees(self.pose.yaw), 1), waypoint=index,
+                           steering=round(steering, 2))
+        finally:
+            self.halt()
+        raise TrialBlocked("The forward passage reached its time limit")
+
+    def follow_in_steps(self) -> dict:
+        points, state = self.settle()
+        stalled = 0
+        finish_by = time.monotonic() + 56
+        for _ in range(28):
+            if self.passage.reached(self.pose):
+                return state
+            if time.monotonic() >= finish_by:
+                break
+            path = choose_path(self.grid, self.pose, self.passage, 0, self.radii)
+            first = path[0]
+            if not self.feasible(points, first.travel, first.steer):
+                raise TrialBlocked("The next mapped primitive is blocked by live returns")
+            start_count = state["count"]
+            start_pose = self.pose
+            brake_at = first.travel - 13
+            step_deadline = time.monotonic() + 1.15
+            try:
+                while time.monotonic() < step_deadline:
+                    result = self.next_scan(min(step_deadline, time.monotonic() + .15))
+                    if result is None:
+                        break
+                    points, state, valid = result
+                    progress = (state["count"] - start_count) / COUNTS_PER_MM
+                    if progress >= brake_at or self.passage.reached(self.pose):
+                        break
+                    remaining = max(24, first.travel - progress)
+                    if not self.feasible(points, remaining, first.steer):
+                        break
+                    self.drive(first.steer, 430, valid)
+            finally:
+                self.halt()
+            points, state = self.settle()
+            distance = (state["count"] - start_count) / COUNTS_PER_MM
+            yaw = yaw_delta(self.pose.yaw, start_pose.yaw)
+            if distance >= 32 and abs(first.steer) >= .65 and yaw * first.steer < -.065:
+                measured_radius = abs(distance * first.steer / yaw)
+                key = 0 if first.steer < 0 else 1
+                low, high = ((245, 510), (155, 315))[key]
+                if low <= measured_radius <= high:
+                    updated = list(self.radii)
+                    updated[key] = .7 * updated[key] + .3 * measured_radius
+                    self.radii = tuple(updated)
+            record("primitive_stopped", travel_mm=round(distance), steer=first.steer,
+                   x=round(self.pose.x), y=round(self.pose.y), yaw=round(math.degrees(self.pose.yaw), 1),
+                   radius_mm=[round(r) for r in self.radii])
+            stalled = stalled + 1 if distance < 7 else 0
+            if stalled >= 2:
+                raise TrialBlocked("Repeated localized forward primitives could not move")
+        raise TrialBlocked("The precision passage reached its time limit")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("map", type=Path)
+    parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--no-reverse", action="store_true")
+    parser.add_argument("--stepwise", action="store_true", help="Stop and replan each forward primitive")
+    parser.add_argument("--radii", nargs=2, type=float, metavar=("LEFT_MM", "RIGHT_MM"), default=TURN_RADII)
+    parser.add_argument("--initial-pose", nargs=3, type=float, metavar=("X_MM", "Y_MM", "YAW_DEG"),
+                        help="Approximate rear-axle pose used to localize a stopped vehicle")
+    ns = parser.parse_args()
+    with np.load(ns.map, allow_pickle=False) as data:
+        grid = Map(data["free"], data["occupied"], tuple(data["bounds"]))
+        x, y = data["marker"]
+        passage = Passage(float(x), float(y), float(data["axis"]), int(data["side"]))
+    if not all(math.isfinite(r) and 150 <= r <= 650 for r in ns.radii):
+        raise TrialBlocked("Turn radii must be finite and between 150 and 650 mm")
+    runner = FieldRun(grid, passage, tuple(ns.radii))
+    if not stationary(runner.initial):
+        raise TrialBlocked("The chassis must be parked")
+    if ns.initial_pose is not None:
+        x, y, yaw = ns.initial_pose
+        runner.pose = Pose(x, y, math.radians(yaw))
+    runner.count = runner.initial["count"]
+    _, state = runner.settle(initial=True)
+    path = choose_path(grid, runner.pose, passage, 0 if ns.no_reverse else REVERSE_DISTANCE_MM, runner.radii)
+    if path[0].travel < 0:
+        verify_reverse_exit(grid, runner.pose, passage, path[0], runner.radii)
+    record("route_ready", segments=len(path), reverse_mm=round(max(0, -path[0].travel)),
+           forward_mm=round(sum(max(0, p.travel) for p in path)))
+    if not ns.execute:
+        return 0
+    try:
+        runner.lock()
+        actual = runner.state()
+        if actual["count"] != state["count"] or not stationary(actual):
+            raise TrialBlocked("The vehicle moved before taking the lease")
+        if path[0].travel < 0:
+            runner.reverse(path[0])
+            path = choose_path(grid, runner.pose, passage, 0, runner.radii)
+            record("route_after_reverse", segments=len(path),
+                   forward_mm=round(sum(p.travel for p in path)))
+        if ns.stepwise:
+            final = runner.follow_in_steps()
+            record("pillar_passed", stopped=stationary(final), final_count=final["count"])
+            return 0
+        for attempt in range(3):
+            try:
+                runner.follow(path)
+                _, final = runner.settle()
+                if not passage.reached(runner.pose):
+                    raise TrialBlocked("The stopped pose does not confirm a complete passage")
+                record("pillar_passed", stopped=stationary(final), final_count=final["count"])
+                return 0
+            except TrialBlocked as error:
+                record("replan", reason=str(error), attempt=attempt + 1)
+                if attempt == 2:
+                    raise
+                runner.settle()
+                path = choose_path(grid, runner.pose, passage, 0, runner.radii)
+    finally:
+        runner.release()
+        end = time.monotonic() + 1.6
+        while not stationary(final := runner.state()) and time.monotonic() < end:
+            time.sleep(.05)
+        record("final_state", stopped=stationary(final), final_count=final["count"])
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (OSError, TrialBlocked) as error:
+        record("blocked", reason=str(error))
+        raise SystemExit(1)

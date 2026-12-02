@@ -84,7 +84,17 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 .lidar-clearance dt{color:#41546b}
 .lidar-clearance dd{margin:0;font-weight:650;font-variant-numeric:tabular-nums}
 #lidarStatus[data-state="live"]{color:#166534;background:#f0fdf4;border-color:#bbd9c5}
-#lidarPlot{display:block;width:100%;height:clamp(300px,60vh,560px);border:1px solid #d1d5db;background:#f8fafc}
+#lidarPlot{display:block;width:100%;height:var(--preview-height);border:1px solid #d1d5db;background:#f8fafc}
+.lidar-preview{--preview-height:clamp(300px,58vh,530px);display:grid;grid-template-columns:minmax(0,min(36%,calc(var(--preview-height) * .75))) minmax(0,1fr);gap:14px;padding:12px;border:1px solid #d1d5db;background:#fcfdfe}
+.lidar-preview figure{margin:0;min-width:0}
+.lidar-preview figcaption{margin:0 0 6px;font-size:13px;font-weight:650;color:#22364b}
+#lidarCameraPanel #video{height:var(--preview-height);aspect-ratio:3/4}
+@media(max-width:640px){
+  .lidar-preview{grid-template-columns:minmax(0,1fr);gap:12px;padding:10px}
+  .lidar-preview figure:first-child{width:min(100%,154px);justify-self:center}
+  #lidarCameraPanel #video{height:auto}
+  #lidarPlot{height:clamp(245px,68vw,330px)}
+}
 .lidar-note{margin:8px 0 0;color:#4b5563;font-size:13px}
 .lidar-view-tabs{display:flex;gap:6px;margin:0 0 12px}
 .lidar-view-tabs button[aria-pressed="true"]{background:#22364b;color:#fff;border-color:#22364b}
@@ -157,7 +167,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
       <button id="mediaTabBev" onclick="showMedia('bev')">BEV</button>
     </div>
     <div id="cameraPanel" class="video-panel active">
-      <iframe id="video" allow="autoplay; fullscreen"></iframe>
+      <iframe id="video" title="实时 RGB 相机" allow="autoplay; fullscreen"></iframe>
     </div>
     <div id="bevPanel" class="video-panel">
       <div class="row">
@@ -270,7 +280,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
 <section id="debugLidarPanel" class="debug-panel">
   <div class="lidar-view-tabs" role="group" aria-label="激光雷达视图">
     <button id="lidarMapTab" type="button" aria-controls="lidarMapView" aria-pressed="true">场地图</button>
-    <button id="lidarScanTab" type="button" aria-controls="lidarScanView" aria-pressed="false">实时点云</button>
+    <button id="lidarScanTab" type="button" aria-controls="lidarScanView" aria-pressed="false">实时预览</button>
   </div>
   <div id="lidarMapView">
     <div class="row lidar-map-header">
@@ -290,7 +300,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
   <div id="lidarScanView" hidden>
   <div class="lidar-toolbar">
     <div class="row">
-      <h2>激光雷达</h2>
+      <h2>RGB 与雷达</h2>
       <span id="lidarStatus" class="pill" role="status">等待扫描</span>
       <span id="lidarStats" class="lidar-stat"></span>
     </div>
@@ -306,8 +316,17 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
     <div><dt>左墙</dt><dd id="lidarLeft">—</dd></div>
     <div><dt>右墙</dt><dd id="lidarRight">—</dd></div>
   </dl>
-  <canvas id="lidarPlot" role="img" aria-label="实时点云、墙线和前方净空，环线单位为米"></canvas>
-  <p id="lidarAlignment" class="lidar-note">车头方向待标定。图上方为雷达 0°。</p>
+  <div class="lidar-preview">
+    <figure>
+      <figcaption>RGB 相机</figcaption>
+      <div id="lidarCameraPanel"></div>
+    </figure>
+    <figure>
+      <figcaption>实时点云</figcaption>
+      <canvas id="lidarPlot" role="img" aria-label="车头朝上的实时点云、墙线和前方净空，环线单位为米"></canvas>
+    </figure>
+  </div>
+  <p id="lidarAlignment" class="lidar-note">正在读取车头方向。</p>
   </div>
 </section>
 
@@ -367,7 +386,7 @@ let ws, cvWs, state = {}, cvState = null, cvBevView = "bev", reconnectTimer = 0,
 let lastPilotSentAt = 0;
 let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload = {}, lastPilotPayload = {}, driveActive = false;
 let activeDebugPanel = "diagnostics", configEntries = [];
-let lidarScan = null, lidarCourse = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
+let lidarScan = null, lidarCourse = null, lidarForwardDeg = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
 let lidarView = "map", lidarMap = null, lidarMapRaster = null, lidarMapTimer = 0, lidarMapRequest = null;
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
@@ -840,14 +859,15 @@ function drawLidar(){
     ctx.fillText(`${range * ring / 4000} m`, x + r, y + 15);
   }
   const course = lidarScan?.course;
-  ctx.fillText(course ? "车头" : "雷达 0°", x, y - radius - 6);
-  if(lidarScan){
+  const forward = course?.forward_deg ?? lidarForwardDeg;
+  ctx.fillText(Number.isFinite(forward) ? "前向" : "等待车头方向", x, y - radius - 6);
+  if(lidarScan && Number.isFinite(forward)){
     ctx.fillStyle = "#145c97";
     const points = lidarScan.points;
     for(let offset = 0; offset < points.byteLength; offset += 4){
       const angle = points.getUint16(offset, true), distance = points.getUint16(offset + 2, true);
       if(distance <= 0 || distance > range) continue;
-      const radians = (angle / 100 - (course?.forward_deg ?? 0)) * Math.PI / 180, r = distance * radius / range;
+      const radians = (angle / 100 - forward) * Math.PI / 180, r = distance * radius / range;
       ctx.fillRect(x + Math.sin(radians) * r - 1.35, y - Math.cos(radians) * r - 1.35, 2.7, 2.7);
     }
     if(course){
@@ -916,7 +936,7 @@ function renderLidar(data){
   text("lidarFront", distance(geometry?.front_mm));
   text("lidarLeft", distance(geometry?.left?.mm));
   text("lidarRight", distance(geometry?.right?.mm));
-  text("lidarAlignment", geometry ? "图上方为车头。距离从雷达中心起算。" : "等待车头标定数据。图上方为雷达 0°。");
+  text("lidarAlignment", Number.isFinite(lidarForwardDeg) ? "图上方为前向，距离从雷达中心起算。" : "正在读取车头方向。");
   if(!previous || !lidarScan || previous.sequence !== lidarScan.sequence) scheduleLidarDraw();
 }
 function connectLidar(){
@@ -932,6 +952,7 @@ function connectLidar(){
       const data = typeof event.data === "string" ? JSON.parse(event.data) : decodeLidarScan(event.data);
       if(data.type === "course"){
         lidarCourse = data;
+        if(Number.isFinite(data.course?.forward_deg)) lidarForwardDeg = data.course.forward_deg;
         return;
       }
       if(data.status === "live" && lidarCourse?.sequence === data.sequence) data.course = lidarCourse.course;
@@ -954,6 +975,12 @@ function connectLidar(){
   };
 }
 function syncLidarPreview(){
+  const camera = $("video");
+  const outlet = activeDebugPanel === "lidar" && lidarView === "scan" ? $("lidarCameraPanel") : $("cameraPanel");
+  if(camera.parentElement !== outlet){
+    if(typeof outlet.moveBefore === "function") outlet.moveBefore(camera, null);
+    else outlet.append(camera);
+  }
   if(lidarVisible()){
     scheduleLidarDraw();
     if(!lidarTimer) connectLidar();

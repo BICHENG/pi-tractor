@@ -101,6 +101,8 @@ def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points,
 
 
 class FieldRun:
+    registration_full_support = True
+
     def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None, on_state=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
         from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
@@ -166,6 +168,7 @@ class FieldRun:
             if require_clear and (not self.grid.clear(match[0]) or not self.passage.allows(match[0])):
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
+            self.registration_full_support = self.registration.full_support
             self.count = state["count"]
             self.scan = scan
             if self.on_pose is not None and not anchored:
@@ -391,11 +394,12 @@ class FieldRun:
                         raise TrialBlocked("Measured speed requires a clear braking arc")
                     if not math.isfinite(self.registration_error_mm):
                         raise TrialBlocked("LiDAR registration confidence is unavailable")
-                    registration_error = self.registration_error_mm
-                    bands = tuple(speed_calibration.eligible(
-                        stations, curvatures, index, error=registration_error,
+                    eligible = speed_calibration.eligible(
+                        stations, curvatures, index, error=self.registration_error_mm,
                         tracking=tracking_error, heading=abs(yaw_delta(self.pose.yaw, closest.yaw)),
-                        seconds_left=min(valid, deadline)-time.monotonic()))
+                        seconds_left=min(valid, deadline)-time.monotonic())
+                    bands = tuple(band for band in eligible
+                                  if self.registration_full_support or band is speed_calibration.bands[0])
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 options = []
@@ -462,7 +466,7 @@ class FieldRun:
                     record("forward", x=round(x), y=round(y),
                            yaw=round(math.degrees(self.pose.yaw), 1), waypoint=index,
                            steering=round(steering, 2), target_cnt_s=request, measured_cnt_s=round(measured),
-                           stop_mm=round(braking, 1))
+                           stop_mm=round(braking, 1), map_support="full" if self.registration_full_support else "partial")
         finally:
             self.halt(hold_steering=True)
         raise TrialBlocked("The forward passage reached its time limit")

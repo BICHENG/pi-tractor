@@ -17,7 +17,7 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move, plan, scan_points
+    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, Registration, move, plan, scan_points
     from course_route import CourseGate, CourseRoute
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
@@ -116,6 +116,32 @@ class LidarNavigationTest(unittest.TestCase):
                 patch("mapped_course.time.monotonic", side_effect=[0.0, 1.0]):
             with self.assertRaisesRegex(TrialBlocked, "could not register"):
                 runner.next_scan(.5)
+
+    def test_partial_front_view_requires_independent_wall_geometry(self):
+        longitudinal = np.arange(0, 1160, CELL_MM)
+        side = np.column_stack((longitudinal, np.full_like(longitudinal, 480)))
+        opposite = side * (1, -1)
+        lateral = np.arange(-460, 480, CELL_MM)
+        end = np.column_stack((np.full_like(lateral, 1160), lateral))
+        occupied = np.zeros_like(self.grid.occupied)
+        cells_x, cells_y = ((np.vstack((side, opposite, end)) - self.grid.origin) // CELL_MM).T
+        occupied[cells_y, cells_x] = True
+        registration = Registration(Map(~occupied, occupied, self.grid.origin))
+        guess = Pose(-89, -6, math.radians(.2))
+
+        def obscured(known):
+            outliers = np.column_stack((np.linspace(540, 740, len(known)), np.zeros(len(known))))
+            return np.repeat(np.vstack((known, outliers)), 2, axis=0)
+
+        wall_pair = np.vstack((side[6:46], end[8:26]))
+        result = registration.locate(obscured(wall_pair), guess)
+        self.assertIsNotNone(result)
+        self.assertLess(math.dist((result[0].x, result[0].y), (self.pose.x, self.pose.y)), 10)
+        self.assertFalse(registration.full_support)
+        self.assertIsNone(registration.locate(obscured(np.vstack((side[6:36], opposite[6:36]))), guess))
+        self.assertIsNone(registration.locate(obscured(np.repeat(wall_pair[::4], 4, axis=0)), guess))
+        self.assertIsNotNone(registration.locate(np.repeat(wall_pair, 2, axis=0), guess))
+        self.assertTrue(registration.full_support)
 
     def test_course_search_does_not_accept_a_path_after_its_deadline(self):
         now = 0
@@ -492,9 +518,13 @@ class LidarNavigationTest(unittest.TestCase):
 
         straight_end = move(self.pose, 900, 0)
         straight = [Primitive(straight_end, 900, 0)]
-        for error, hits, running, expected in ((24, [], 0, 1250), (3, [(190, 0)], 0, 800), (3, [(190, 0)], 2000, 0)):
-            with self.subTest(error=error, hits=hits, running=running), patch("mapped_course.record"):
+        for error, hits, running, full, expected in (
+            (24, [], 0, True, 1250), (3, [(190, 0)], 0, True, 800),
+            (3, [(190, 0)], 2000, True, 0), (3, [], 0, False, 800),
+        ):
+            with self.subTest(error=error, hits=hits, running=running, full=full), patch("mapped_course.record"):
                 runner.pose, runner.registration_error_mm, runner.previous_steer = self.pose, error, 0
+                runner.registration_full_support = full
                 runner.passage = Waypoint(straight_end.x, straight_end.y, straight_end.yaw, radius=26)
                 telemetry = {"measured_encoder_rate": running, "target_encoder_rate": running}
                 runner.next_scan = Mock(side_effect=[(np.asarray(hits).reshape(-1, 2), telemetry, time.monotonic()+.16), None])
@@ -513,6 +543,7 @@ class LidarNavigationTest(unittest.TestCase):
         occupied[y, x] = True
         runner.grid = Map(self.grid.free, occupied, self.grid.origin)
         runner.pose, runner.registration_error_mm, runner.previous_steer = self.pose, 3, 0
+        runner.registration_full_support = True
         runner.next_scan = Mock(side_effect=[(np.empty((0, 2)), {"measured_encoder_rate": 0, "target_encoder_rate": 0},
                                                   time.monotonic()+.16), None])
         runner.drive, runner.halt = Mock(), Mock()

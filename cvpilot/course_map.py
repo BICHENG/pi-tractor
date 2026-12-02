@@ -1,7 +1,7 @@
 """Registered point-cloud map and collision-checked Ackermann path search."""
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from heapq import heappop, heappush
 from itertools import count
 import math
@@ -297,8 +297,40 @@ class Registration:
             raise ValueError("The map has too few registered returns")
         # FLANN_INDEX_KDTREE_SINGLE gives exact nearest neighbours for this small 2D map.
         self.tree = cv2.flann_Index(self.surface, {"algorithm": 4, "leaf_max_size": 12})
+        self.full_support = False
+
+    @cached_property
+    def wall_normals(self) -> tuple[np.ndarray, np.ndarray]:
+        indices, distances = self.tree.knnSearch(self.surface, 8, params={"checks": 28})
+        nearby = distances <= 65**2
+        count = nearby.sum(axis=1)
+        neighbors = self.surface[indices]
+        center = (neighbors * nearby[:, :, None]).sum(axis=1) / count[:, None]
+        offsets = (neighbors - center[:, None, :]) * nearby[:, :, None]
+        values, axes = np.linalg.eigh(offsets.transpose(0, 2, 1) @ offsets / count[:, None, None])
+        on_wall = (count >= 5) & (values[:, 1] >= 300) & (values[:, 0] <= .16 * values[:, 1])
+        return axes[:, :, 0], on_wall
+
+    def _has_wall_support(self, indices: np.ndarray, residuals: np.ndarray, lidar: np.ndarray) -> bool:
+        # Give each occupied cell one vote regardless of ray density or viewing angle.
+        best = np.full(len(self.surface), np.inf)
+        np.minimum.at(best, indices, residuals)
+        close = best <= 35**2
+        if close.sum() < 36 or np.median(best[close]) > 14**2:
+            return False
+        directions, on_wall = self.wall_normals
+        walls = close & on_wall
+        normals = directions[walls]
+        # A single wall or parallel walls cannot constrain motion along the corridor.
+        if len(normals) < 27 or np.linalg.eigvalsh(normals.T @ normals)[0] < 4.5:
+            return False
+        lever = (self.surface[walls] - lidar) / 850
+        jacobian = np.column_stack((normals, -normals[:, 0] * lever[:, 1] + normals[:, 1] * lever[:, 0]))
+        singular = np.linalg.svd(jacobian, compute_uv=False)
+        return bool(singular[-1] >= .10 * singular[0])
 
     def locate(self, points: np.ndarray, guess: Pose) -> tuple[Pose, float] | None:
+        self.full_support = False
         ranges = np.linalg.norm(points, axis=1)
         source = points[(ranges > 250) & (ranges < 2600)][::2]
         if len(source) < 48:
@@ -323,11 +355,22 @@ class Registration:
                 return None
             yaw += math.atan2(adjust[1, 0], adjust[0, 0])
             x, y = (np.array((x, y)) - pivot) @ adjust.T + target
+        lidar = np.array((x, y))
+        shift = np.linalg.norm(lidar - prior)
+        turn = abs(yaw_delta(yaw, guess.yaw))
+        if shift > 75 or turn > math.radians(10):
+            return None
+        a, b = math.cos(yaw), math.sin(yaw)
+        moved = source @ ((a, b), (-b, a)) + lidar
+        indices, residuals = self.tree.knnSearch(np.ascontiguousarray(moved, dtype=np.float32), 1,
+                                                  params={"checks": 28})
+        residuals = residuals[:, 0]
         inliers = (residuals <= 70**2).mean()
         error = math.sqrt(float(np.median(residuals)))
-        if inliers < .58 or error > 33 or np.linalg.norm(np.array((x, y)) - prior) > 75:
-            return None
-        if abs(yaw_delta(yaw, guess.yaw)) > math.radians(10):
+        if inliers >= .58 and error <= 33:
+            self.full_support = True
+        elif (shift > 32 or turn > math.radians(4) or inliers < .45
+              or not self._has_wall_support(indices[:, 0], residuals, lidar)):
             return None
         # The lattice expands many poses from this result. Keep its scalar math on the Python float path.
         return Pose(float(x) - AXLE_TO_LIDAR*math.cos(yaw), float(y) - AXLE_TO_LIDAR*math.sin(yaw), yaw), error

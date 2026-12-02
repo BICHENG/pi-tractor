@@ -755,7 +755,7 @@ class LidarNavigationTest(unittest.TestCase):
         state = {"measured_encoder_rate": 530, "count": 850}
         runner.next_scan = Mock(return_value=(np.empty((0, 2)), state, time.monotonic() + .16))
         runner.drive, runner.halt = Mock(), Mock()
-        finish = Mock(return_value=True)
+        finish = Mock(return_value=np.bool_(True))
         self.assertIsNone(runner.follow([Primitive(target, 300, 0)], on_progress=finish))
         finish.assert_called_once_with(self.pose, state)
         runner.drive.assert_not_called()

@@ -433,7 +433,7 @@ class FieldRun:
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result
-                if on_progress is not None and on_progress(self.pose, state) is True:
+                if on_progress is not None and on_progress(self.pose, state):
                     return None
                 if continuation is not None:
                     if more := continuation(self.pose, points):

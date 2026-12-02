@@ -333,6 +333,10 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
             <div><dt>配准残差 P95</dt><dd id="lidarBenchmarkRegistration">—</dd></div>
             <div><dt>横向误差 P95</dt><dd id="lidarBenchmarkLateral">—</dd></div>
             <div><dt>航向误差 P95</dt><dd id="lidarBenchmarkHeadingError">—</dd></div>
+            <div><dt>转向回读偏差 P95</dt><dd id="lidarBenchmarkSteeringError">—</dd></div>
+            <div><dt>跟速误差 P95</dt><dd id="lidarBenchmarkSpeedError">—</dd></div>
+            <div><dt>控制周期 P95</dt><dd id="lidarBenchmarkControl">—</dd></div>
+            <div><dt>扫圈解码到发令 P95</dt><dd id="lidarBenchmarkCommand">—</dd></div>
             <div><dt>扫圈解码到舵机写入 P95</dt><dd id="lidarBenchmarkSteer">—</dd></div>
             <div><dt>扫圈解码到电机写入 P95</dt><dd id="lidarBenchmarkMotor">—</dd></div>
             <div><dt>续算到结果 P95</dt><dd id="lidarBenchmarkPlan">—</dd></div>
@@ -1201,11 +1205,13 @@ function updateLidarRun(){
     for(const [id, key, unit] of [
       ["Scan", "scan_period_ms", "ms"], ["Registration", "registration_residual_mm", "mm"],
       ["Lateral", "lateral_error_mm", "mm"], ["HeadingError", "heading_error_deg", "°"],
+      ["SteeringError", "steering_readback_error_pct", "百分点"], ["SpeedError", "speed_error_cnt_s", "cnt/s"],
+      ["Control", "command_period_ms", "ms"], ["Command", "sweep_to_command_ms", "ms"],
       ["Steer", "sweep_to_steer_write_ms", "ms"], ["Motor", "sweep_to_motor_write_ms", "ms"],
       ["Plan", "rolling_plan_ms", "ms"], ["Brake", "zero_ack_to_stop_mm", "mm"]
     ]){
       const value = metrics?.[key]?.p95;
-      text(`lidarBenchmark${id}`, Number.isFinite(value) ? `${value.toFixed(1)} ${unit}` : "—");
+      text(`lidarBenchmark${id}`, Number.isFinite(value) ? `${value.toFixed(id === "SteeringError" ? 2 : 1)} ${unit}` : "—");
     }
   }
   $("lidarRunPeak").hidden = !Number.isFinite(run.peak_cnt_s);

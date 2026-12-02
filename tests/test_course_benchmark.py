@@ -13,7 +13,7 @@ HAS_NUMPY = find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
 
-    from course_benchmark import CourseBenchmark, EncoderCalibration, compare, evaluate, read_events
+    from course_benchmark import CourseBenchmark, EncoderCalibration, compare, evaluate, promote_profile, read_events
 
 
 @unittest.skipUnless(HAS_NUMPY, "LiDAR run records require NumPy")
@@ -30,8 +30,9 @@ class CourseBenchmarkTest(unittest.TestCase):
                      observed_ns=1_018_000_000, registration_started_ns=1_020_000_000,
                      registration_finished_ns=1_026_000_000, pose=[0, 0, 0], registration_residual_mm=7)
             run.emit("command", sequence=10, sent_ns=1_029_000_000, ack_ns=1_042_000_000,
-                     target_cnt_s=530, accepted=True,
-                     feedback={"drive_applied_output": "steer", "drive_applied_monotonic_ns": 1_036_000_000})
+                     target_cnt_s=530, accepted=True, request_steer=.12,
+                     feedback={"drive_applied_output": "steer", "drive_applied_monotonic_ns": 1_036_000_000,
+                               "steering": .119})
             run.emit("tracking", lateral_error_mm=12, heading_error_deg=3, speed_error_cnt_s=70)
             run.emit("scan", frame={"sequence": 11, "scan_monotonic_ns": 1_100_000_000},
                      observed_ns=1_130_000_000, registration_started_ns=1_132_000_000,
@@ -54,6 +55,7 @@ class CourseBenchmarkTest(unittest.TestCase):
             self.assertEqual(report["metrics"]["sweep_to_steer_write_ms"]["p95"], 36)
             self.assertIsNone(report["metrics"]["sweep_to_motor_write_ms"]["p95"])
             self.assertEqual(report["metrics"]["lateral_error_mm"]["p95"], 12)
+            self.assertEqual(report["metrics"]["steering_readback_error_pct"]["p95"], .1)
             self.assertEqual(report["metrics"]["zero_ack_to_stop_mm"]["p95"], 20)
             self.assertEqual(evaluate(read_events(run.trace))["metrics"], report["metrics"])
             self.assertEqual(json.loads((run.directory / "summary.json").read_text()), report)
@@ -97,6 +99,34 @@ class CourseBenchmarkTest(unittest.TestCase):
         self.assertTrue(result["verified"])
         self.assertEqual(result["counts_per_mm"], 4.85)
         self.assertEqual([row["wall_travel_mm"] for row in result["samples"]], [280] * 3)
+
+    def test_profile_promotion_preserves_current_selection_without_a_matching_field_result(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            baseline, rolling = root / "fixed", root / "rolling"
+            baseline.mkdir()
+            rolling.mkdir()
+            old = b"verified previous profile"
+            candidate = b'{"chassis_sha256":"chassis","bands":[{"target_cnt_s":530},{"target_cnt_s":1000}]}'
+            active = root / "speed-calibration.json"
+            active.write_bytes(old)
+            (rolling / active.name).write_bytes(candidate)
+            complete = {"source": "field", "recording_complete": True, "status": "lap_completed", "parked": True,
+                        "map_sha256": "same", "chassis_sha256": "chassis", "direction": "ccw", "target_laps": 3,
+                        "start_pose": [0, 0, 0], "lap_times_ms": [4000] * 3, "mode": "rolling",
+                        "speed_calibration_sha256": sha256(old).hexdigest()}
+            (baseline / "summary.json").write_text(json.dumps(complete))
+            result = dict(complete, mode="rolling", lap_times_ms=[3600] * 3,
+                          speed_calibration_sha256=sha256(candidate).hexdigest())
+            (rolling / "trace.jsonl").write_text("\n".join(json.dumps({"event": "command", "accepted": True,
+                                                                    "target_cnt_s": gear}) for gear in (530, 1000)))
+            (rolling / "summary.json").write_text(json.dumps(dict(result, start_pose=[43, 0, 0])))
+            self.assertFalse(promote_profile(baseline, rolling, active)["promoted"])
+            self.assertEqual(active.read_bytes(), old)
+            (rolling / "summary.json").write_text(json.dumps(result))
+            self.assertTrue(promote_profile(baseline, rolling, active)["promoted"])
+            self.assertEqual(active.read_bytes(), candidate)
+            self.assertEqual((root / (active.name + ".previous")).read_bytes(), old)
 
 
 if __name__ == "__main__":

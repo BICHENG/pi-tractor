@@ -10,11 +10,11 @@ import os
 from pathlib import Path
 from queue import Full, Queue
 from statistics import mean, median
-from tempfile import mkdtemp
+from tempfile import NamedTemporaryFile, mkdtemp
 from threading import Thread
 import time
 
-from course_speed import COUNTS_PER_MM
+from course_speed import COUNTS_PER_MM, HIGH_RATE
 
 
 BENCHMARK_DIRECTORY = Path("/var/lib/pi-tractor/course/runs")
@@ -98,7 +98,7 @@ class EncoderCalibration:
 def evaluate(events):
     measure = {name: [] for name in ("scan_period_ms", "scan_age_at_read_ms", "registration_ms",
                                     "registration_residual_mm", "lateral_error_mm", "heading_error_deg",
-                                    "speed_error_cnt_s", "command_period_ms", "sweep_to_command_ms",
+                                    "speed_error_cnt_s", "steering_readback_error_pct", "command_period_ms", "sweep_to_command_ms",
                                     "command_to_ack_ms", "sweep_to_steer_write_ms", "sweep_to_motor_write_ms",
                                     "planning_result_ms", "rolling_plan_ms", "zero_ack_to_park_confirmation_ms",
                                     "zero_ack_to_stop_mm")}
@@ -132,6 +132,9 @@ def evaluate(events):
             measure["sweep_to_command_ms"].append(elapsed_ms(published, sent))
             measure["command_to_ack_ms"].append(elapsed_ms(sent, ack))
             feedback = row["feedback"] or {}
+            request, steering = row.get("request_steer"), feedback.get("steering")
+            if row["accepted"] and isinstance(request, (int, float)) and isinstance(steering, (int, float)):
+                measure["steering_readback_error_pct"].append(100 * abs(request - steering))
             applied = feedback.get("drive_applied_monotonic_ns")
             output = feedback.get("drive_applied_output")
             if output in ("steer", "motor") and elapsed_ms(sent, applied) is not None and elapsed_ms(applied, ack) is not None:
@@ -171,8 +174,11 @@ def read_events(path: Path):
 def compare(baseline: dict, candidate: dict) -> dict:
     pair = (baseline, candidate)
     start, following = baseline.get("start_pose"), candidate.get("start_pose")
-    aligned = (start is not None and following is not None and math.dist(start[:2], following[:2]) <= 25
-               and abs(math.remainder(start[2] - following[2], math.tau)) <= math.radians(2.5))
+    distance, heading = math.inf, math.inf
+    if start is not None and following is not None:
+        distance = math.dist(start[:2], following[:2])
+        heading = math.degrees(abs(math.remainder(start[2] - following[2], math.tau)))
+    aligned = distance <= 25 and heading <= 2.5
     comparable = (all(run.get("source") == "field" and run.get("recording_complete") for run in pair)
                   and aligned
                   and all(baseline.get(key) and baseline[key] == candidate.get(key)
@@ -181,11 +187,110 @@ def compare(baseline: dict, candidate: dict) -> dict:
     complete = [run.get("status") == "lap_completed" and bool(run.get("parked"))
                 and len(times) >= 3 and len(times) == run.get("target_laps")
                 for run, times in zip(pair, timing)]
+    delta = round(sum(timing[1]) - sum(timing[0]), 3) if comparable and all(complete) else None
     return {"baseline": baseline.get("run_id"), "candidate": candidate.get("run_id"),
             "comparable": bool(comparable), "start_aligned": aligned, "completed": complete,
+            "start_offset_mm": round(distance, 1) if math.isfinite(distance) else None,
+            "start_heading_delta_deg": round(heading, 2) if math.isfinite(heading) else None,
             "lap_times_ms": timing, "stops": [run.get("stops") for run in pair],
-            "candidate_minus_baseline_ms": round(sum(timing[1]) - sum(timing[0]), 3)
-            if comparable and all(complete) else None}
+            "candidate_minus_baseline_ms": delta, "candidate_faster": delta is not None and delta < 0}
+
+
+def run_summary(directory: Path) -> dict:
+    return json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+
+
+def propose_profile(directories: list[Path]) -> dict:
+    from course_map import TURN_RADII
+    from course_speed import curvature
+
+    profile = {"chassis_sha256": None, "bands": []}
+    targets = set()
+    for directory in directories:
+        summary = run_summary(directory)
+        digest = summary.get("chassis_sha256")
+        straight = summary.get("mode") == "speed-trial" and summary.get("status") == "speed_qualified"
+        fixed_laps = summary.get("mode") == "fixed" and summary.get("status") == "lap_completed"
+        if (summary.get("source") != "field" or not (straight or fixed_laps) or not summary.get("parked")
+                or not summary.get("recording_complete") or not digest):
+            raise ValueError(f"{directory} needs qualified straight travel or complete fixed-speed field laps")
+        if profile["chassis_sha256"] not in (None, digest):
+            raise ValueError("The field runs used different chassis settings")
+        profile["chassis_sha256"] = digest
+        events = list(read_events(directory / "trace.jsonl"))
+        commands = [row for row in events if row["event"] == "command" and row["accepted"]]
+        requests = {row["target_cnt_s"] for row in commands}
+        if len(requests) != 1:
+            raise ValueError(f"{directory} needs one fixed positive target")
+        target, = requests
+        allowed = (1000 < target <= 1500 or target == HIGH_RATE) if straight else 500 <= target <= 1000
+        if not allowed or target in targets:
+            raise ValueError(f"Invalid or duplicate fixed speed target {target}")
+        targets.add(target)
+        measured = [row["chassis"]["measured_encoder_rate"] for row in events if row["event"] == "scan"
+                    and row.get("chassis", {}).get("target_encoder_rate") == target]
+        coast = summary["metrics"]["zero_ack_to_stop_mm"]["max"]
+        if not measured or not .85 * target <= median(measured) <= 1.15 * target or coast is None:
+            raise ValueError(f"{directory} lacks measured travel at target or a confirmed coast distance")
+        turn = max(curvature(row["steer"], TURN_RADII) for row in commands)
+        radius = round(1 / turn, 3) if turn else 2500
+        if straight:
+            radius = max(radius, summary["steering_min_radius_mm"])
+        profile["bands"].append({"target_cnt_s": target, "peak_cnt_s": 100 * math.ceil((max(target, max(measured)) + 50) / 100),
+                                 "coast_mm": 5 * math.ceil((coast + 5) / 5),
+                                 "min_turn_radius_mm": radius,
+                                 "field_run": summary["run_id"]})
+    profile["bands"].sort(key=lambda row: row["target_cnt_s"])
+    return profile
+
+
+def write_profile(path: Path, content: bytes) -> None:
+    with NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        name = Path(temporary.name)
+        try:
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        except BaseException:
+            temporary.close()
+            name.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(name, path)
+    finally:
+        name.unlink(missing_ok=True)
+
+
+def promote_profile(baseline: Path, candidate: Path, destination: Path) -> dict:
+    reference, result = run_summary(baseline), run_summary(candidate)
+    decision = compare(reference, result)
+    decision["promoted"] = False
+    if not decision["candidate_faster"] or result.get("mode") != "rolling":
+        return decision
+    content = (candidate / "speed-calibration.json").read_bytes()
+    profile = json.loads(content)
+    if (sha256(content).hexdigest() != result.get("speed_calibration_sha256")
+            or profile["chassis_sha256"] != result.get("chassis_sha256")):
+        raise ValueError("The candidate has no matching archived speed calibration")
+    bands = {row["target_cnt_s"] for row in profile["bands"]}
+    used = {row["target_cnt_s"] for row in read_events(candidate / "trace.jsonl")
+            if row["event"] == "command" and row["accepted"] and row["target_cnt_s"] > 0}
+    if not bands or bands != used:
+        decision["reason"] = "The field run must exercise each proposed band"
+        return decision
+    if destination.exists():
+        current = destination.read_bytes()
+        if current != content:
+            if reference.get("speed_calibration_sha256") != sha256(current).hexdigest():
+                decision["reason"] = "The reference did not use the current profile"
+                return decision
+            write_profile(destination.with_name(destination.name + ".previous"), current)
+    elif reference.get("mode") != "fixed":
+        decision["reason"] = "The first profile needs a fixed-speed field reference"
+        return decision
+    write_profile(destination, content)
+    decision["promoted"] = True
+    return decision
 
 
 class CourseBenchmark:
@@ -258,14 +363,22 @@ class CourseBenchmark:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path, help="Recorded LiDAR run directory")
-    parser.add_argument("--compare", type=Path, metavar="RUN", help="Compare two runs from the same saved map")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--compare", type=Path, metavar="RUN", help="Compare two runs from the same saved map")
+    action.add_argument("--propose", type=Path, nargs="+", metavar="RUN",
+                        help="Propose speed bands from fixed-speed field recordings")
+    parser.add_argument("--promote", type=Path, metavar="PROFILE", help="Install the compared rolling profile if faster")
     args = parser.parse_args()
-    if args.compare is None:
+    if args.promote is not None and args.compare is None:
+        parser.error("--promote requires --compare")
+    if args.propose:
+        output = propose_profile([args.run, *args.propose])
+    elif args.promote is not None:
+        output = promote_profile(args.run, args.compare, args.promote)
+    elif args.compare is None:
         output = evaluate(read_events(args.run / "trace.jsonl"))
     else:
-        baseline = json.loads((args.run / "summary.json").read_text(encoding="utf-8"))
-        candidate = json.loads((args.compare / "summary.json").read_text(encoding="utf-8"))
-        output = compare(baseline, candidate)
+        output = compare(run_summary(args.run), run_summary(args.compare))
     print(json.dumps(output, indent=2, allow_nan=False))
 
 

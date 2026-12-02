@@ -139,6 +139,8 @@ python3 cvpilot/course_benchmark.py <运行目录> --compare <候选目录>
 
 回放从原始扫圈重新定位和建图。对比要求同一初始地图、底盘配置、起跑方向和圈数，并且两组均完成三圈及以上并在起点停稳。
 
+用 `course_benchmark.py <实测目录> --propose <另一档实测目录>` 从记录生成调速表，试跑时通过 `--speed-calibration` 读取。对照通过后，在 `--compare` 命令中加 `--promote <调速表路径>`，以实车数据决定是否启用候选。替换时会备份现用文件。
+
 ## 二开从这里开始
 
 先确认板端能跑：

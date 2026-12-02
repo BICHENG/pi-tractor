@@ -123,6 +123,17 @@ class LidarNavigationTest(unittest.TestCase):
         with self.assertRaisesRegex(TrialBlocked, "braking clearance"):
             local_drive(runner, points, 0, state, time.monotonic() + .15, None, forward_rate=1000)
 
+    def test_rolling_band_checks_its_full_preview_beyond_the_default_horizon(self):
+        rolling = SpeedCalibration((SpeedBand(530, 850, 40, 1/240), SpeedBand(1000, 1450, 55, 1/345)))
+        runner = Mock(radii=TURN_RADII, registration_error_mm=5, registration_full_support=True)
+        state = {"measured_encoder_rate": 530, "target_encoder_rate": 530}
+        points = np.empty((0, 2))
+        _, rate, preview = local_drive(runner, points, 0, state, time.monotonic() + .15, rolling)
+        self.assertEqual(rate, 1000)
+        self.assertGreater(preview, 180)
+        runner.feasible.side_effect = lambda points, travel, steer, margin: travel <= 180
+        self.assertEqual(local_drive(runner, points, 0, state, time.monotonic() + .15, rolling)[1], 530)
+
     def test_close_side_return_remains_in_plan_map(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)
         ring = 800 * np.column_stack((np.cos(angle), np.sin(angle)))

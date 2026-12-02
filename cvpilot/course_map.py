@@ -238,6 +238,18 @@ def shoulder_blends(rays: np.ndarray) -> np.ndarray:
                 if steps[0] > 4 and steps[-1] > 3 and (steps[1:-1] >= 10).all() and (steps <= 40).all():
                     blends[indexes[:count]] = True
                     break
+    # One ray at the right shoulder can blend the 60 mm body return into the farther plateau.
+    seam = (angles >= 21245) & (angles <= 21325) & (distances >= 100) & (distances <= 135)
+    for index in np.flatnonzero(seam):
+        if index < 2 or index + 4 > len(rays):
+            continue
+        angle_step = np.diff(angles[index-2:index+4])
+        if not ((-115 <= angle_step) & (angle_step <= -55)).all():
+            continue
+        near, far = distances[index+1:index+4], distances[index-2:index]
+        if (48 <= near.min() <= near.max() <= 72 and np.ptp(near) <= 12
+                and 210 <= far.min() <= far.max() <= 248 and np.ptp(far) <= 23):
+            blends[index] = True
     return blends
 
 

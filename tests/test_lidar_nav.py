@@ -90,6 +90,20 @@ class LidarNavigationTest(unittest.TestCase):
         points = scan_points({"points": [(32490, 170), (32490, 150)], "course": {"forward_deg": 90.9}})
         self.assertEqual([round(distance) for distance in np.linalg.norm(points, axis=1)], [170])
 
+    def test_right_shoulder_seam_requires_near_and_far_surfaces(self):
+        nearby_obstacle = (22700, 198)
+        far = [(21464, 225), (21381, 234)]
+        seam = (21298, 113)
+        near = [(21215, 62), (21132, 57), (21049, 59), (20966, 64)]
+        for rays, blend in (([nearby_obstacle] + far + [seam] + near, True),
+                            ([nearby_obstacle] + [(21464, 165)] + far[1:] + [seam] + near, False),
+                            ([nearby_obstacle] + far + [seam] + near[1:], False)):
+            with self.subTest(rays=rays):
+                points = scan_points({"points": rays, "course": {"forward_deg": 90.9}})
+                distances = {round(distance) for distance in np.linalg.norm(points, axis=1)}
+                self.assertEqual(113 not in distances, blend)
+                self.assertIn(198, distances)
+
     def test_forward_can_leave_a_rear_return_without_releasing_the_other_clearance_checks(self):
         rear = np.array([[-152., -137.]])
         self.assertFalse(live_arc_clear(rear, 63, 0, TURN_RADII, margin=8))

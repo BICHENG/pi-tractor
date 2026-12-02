@@ -285,7 +285,13 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
         braking, curvature_limit = calibration.current_limits(measured, target)
         if abs(measured) > 1000 and not clear(braking, runner.previous_steer):
             raise TrialBlocked("The current speed has no verified braking arc")
-    choices = sorted(dict.fromkeys((desired, 0, -.32, .32, -.65, .65, -1, 1)),
+    requested_bend = curvature(desired, runner.radii)
+    bounded = desired
+    has_high_band = calibration is not None and calibration.bands[-1].target > 1000
+    if has_high_band and requested_bend > curvature_limit:
+        radius = runner.radii[0 if desired < 0 else 1]
+        bounded = math.copysign(math.nextafter(curvature_limit * radius, 0), desired)
+    choices = sorted(dict.fromkeys((desired, bounded, 0, -.32, .32, -.65, .65, -1, 1)),
                      key=lambda steer: abs(steer - desired))
     arcs = ((steer, travel) for travel in dict.fromkeys((max(braking, PREVIEW_MM), braking)) for steer in choices)
     for steer, travel in arcs:
@@ -299,9 +305,11 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
                                               tracking=lateral_error_mm, heading=heading_error,
                                               seconds_left=valid_until-time.monotonic())
             for band in candidates:
+                if band.target > 1000 and requested_bend > band.curvature:
+                    continue
                 first_band = band is calibration.bands[0]
                 preview = max(travel, band.stopping if first_band else band.preview)
-                trusted = runner.registration_full_support or (calibration.bands[-1].target > 1000 and band.target <= 1000)
+                trusted = runner.registration_full_support or (has_high_band and band.target <= 1000)
                 if band.target <= speed_ceiling and (first_band or (trusted and not slow)) and clear(preview, steer):
                     rate, travel = band.target, preview
                     break
@@ -422,7 +430,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                                              lateral_error_mm=math.inf if lateral is None else lateral,
                                              heading_error=math.inf if heading is None else math.radians(heading),
                                              speed_ceiling=speed_ceiling)
-            benchmark.emit("planning_result", source="rolling", submitted_ns=started, steer=steer, travel_mm=travel)
+            benchmark.emit("planning_result", source="rolling", submitted_ns=started, desired_steer=desired,
+                           steer=steer, target_cnt_s=rate, travel_mm=travel)
             if time.monotonic() >= min(valid, deadline):
                 continue
             runner.drive(steer, rate, min(valid, deadline))

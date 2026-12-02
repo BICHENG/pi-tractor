@@ -134,6 +134,36 @@ class LidarNavigationTest(unittest.TestCase):
         runner.feasible.side_effect = lambda points, travel, steer, margin: travel <= 180
         self.assertEqual(local_drive(runner, points, 0, state, time.monotonic() + .15, rolling)[1], 530)
 
+    def test_high_speed_keeps_curvature_limited_correction_while_slowing(self):
+        calibration = SpeedCalibration((SpeedBand(530, 950, 35, 1/345),
+                                        SpeedBand(1000, 1450, 55, 1/345),
+                                        SpeedBand(2000, 2350, 125, 1/2500)))
+        runner = Mock(radii=TURN_RADII, previous_steer=0, registration_error_mm=5,
+                      registration_full_support=True)
+        runner.feasible.return_value = True
+        points = np.empty((0, 2))
+        state = {"measured_encoder_rate": 1950, "target_encoder_rate": 2000}
+        for desired, expected in ((-.32, -345/2500), (.32, 240/2500)):
+            with self.subTest(desired=desired):
+                steer, rate, preview = local_drive(runner, points, desired, state, time.monotonic() + .15,
+                                                   calibration, lateral_error_mm=5, heading_error=math.radians(2))
+                self.assertAlmostEqual(steer, expected)
+                self.assertEqual(rate, 1000)
+                self.assertGreaterEqual(preview, calibration.bands[-1].stopping)
+
+    def test_straight_fallback_cannot_unlock_high_speed_during_a_turn(self):
+        calibration = SpeedCalibration((SpeedBand(530, 950, 35, 1/345),
+                                        SpeedBand(1000, 1450, 55, 1/345),
+                                        SpeedBand(2000, 2350, 125, 1/2500)))
+        runner = Mock(radii=TURN_RADII, previous_steer=0, registration_error_mm=5,
+                      registration_full_support=True)
+        runner.feasible.side_effect = lambda points, travel, steer, margin: steer == 0
+        state = {"measured_encoder_rate": 900, "target_encoder_rate": 1000}
+        points = np.empty((0, 2))
+        steer, rate, _ = local_drive(runner, points, -.32, state, time.monotonic() + .15,
+                                     calibration, lateral_error_mm=5, heading_error=math.radians(2))
+        self.assertEqual((steer, rate), (0, 1000))
+
     def test_close_side_return_remains_in_plan_map(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)
         ring = 800 * np.column_stack((np.cos(angle), np.sin(angle)))

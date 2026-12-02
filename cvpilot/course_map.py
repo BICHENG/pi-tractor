@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from functools import cached_property, lru_cache
 from heapq import heappop, heappush
-from itertools import count
+from itertools import count, product
 import math
 from pathlib import Path
 import time
@@ -46,6 +46,7 @@ class LapLine:
                 stations, x, y, yaw, bends = (np.asarray(data[name], dtype=float) for name in
                                               ("s_m", "x_m", "y_m", "yaw_rad", "curvature_m_inv"))
                 length = float(data["lap_length_m"].item())
+                parking = np.asarray(data["parking_pose_mm"], dtype=float) if "parking_pose_mm" in data else None
         except KeyError as error:
             raise ValueError("The fitted lap line is missing samples") from error
         if (stations.ndim != 1 or stations.size < 3 or
@@ -60,6 +61,9 @@ class LapLine:
                 or not math.isclose(abs(winding), math.tau)):
             raise ValueError("The lap line must be a densely sampled closed loop")
         self.start = Pose(*self.xy[0], yaw[0])
+        if parking is not None and (parking.shape != (3,) or not np.isfinite(parking).all()):
+            raise ValueError("Invalid parking pose for the lap line")
+        self.parking = self.start if parking is None else Pose(*parking)
         self.direction = 1 if winding > 0 else -1
         self.stations, self.yaw, self.length = stations * 1000, yaw, length * 1000
         self.bends = bends / 1000
@@ -114,6 +118,23 @@ class Goal(Protocol):
     def allows(self, pose: Pose) -> bool: ...
     def reached(self, pose: Pose) -> bool: ...
     def distance(self, pose: Pose) -> float: ...
+
+
+@dataclass(frozen=True)
+class ParkingSpot:
+    pose: Pose
+    radius_mm: float = 45
+
+    def allows(self, pose: Pose) -> bool:
+        return True
+
+    def reached(self, pose: Pose) -> bool:
+        return (math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) <= self.radius_mm
+                and abs(yaw_delta(pose.yaw, self.pose.yaw)) <= math.radians(14))
+
+    def distance(self, pose: Pose) -> float:
+        return (max(0, math.hypot(pose.x - self.pose.x, pose.y - self.pose.y) - self.radius_mm)
+                + 110 * abs(yaw_delta(pose.yaw, self.pose.yaw)))
 
 
 @dataclass(frozen=True)
@@ -315,13 +336,26 @@ def scan_points(scan: dict, rate: float = 0, steer: float = 0, radii=TURN_RADII)
     return points
 
 
+@dataclass(frozen=True)
+class _Match:
+    pose: Pose
+    error: float
+    full_support: bool
+    axes: np.ndarray | None = None
+
+
 class Registration:
+    _offsets = np.array(list(product((-50, -25, 0, 25, 50), (-50, -25, 0, 25, 50), (-8, -4, 0, 4, 8))))
+    _offset_cost = .045 * np.linalg.norm(_offsets[:, :2], axis=1) + .17 * np.abs(_offsets[:, 2])
+
     def __init__(self, grid: Map):
+        self.grid = grid
         self.surface = grid.surface_points()
         if len(self.surface) < 80:
             raise ValueError("The map has too few registered returns")
         # FLANN_INDEX_KDTREE_SINGLE gives exact nearest neighbours for this small 2D map.
         self.tree = cv2.flann_Index(self.surface, {"algorithm": 4, "leaf_max_size": 12})
+        self.distance_to_wall = cv2.distanceTransform(np.uint8(~grid.occupied), cv2.DIST_L2, cv2.DIST_MASK_PRECISE) * CELL_MM
         self.full_support = False
 
     @cached_property
@@ -360,54 +394,154 @@ class Registration:
         source = points[(ranges > 250) & (ranges < 2600)][::2]
         if len(source) < 48:
             return None
-        x, y, yaw = guess.lidar()
-        prior = np.array((x, y))
+        for alignment in self._align(source, np.array([guess.lidar()])):
+            if match := self._fit(source, guess, alignment, constrain_motion):
+                self.full_support = match.full_support
+                return match.pose, match.error
+        return None
+
+    def _align(self, source: np.ndarray, seeds: np.ndarray, deadline: float = math.inf):
+        xy, yaw = seeds[:, :2], seeds[:, 2]
+        valid = np.ones(len(seeds), dtype=bool)
+        rank = .72 * (len(source) - 1)
+        lower = int(rank)
         for _ in range(7):
-            a, b = math.cos(yaw), math.sin(yaw)
-            moved = source @ np.array(((a, b), (-b, a))) + (x, y)
-            indices, residuals = self.tree.knnSearch(np.ascontiguousarray(moved, dtype=np.float32),
-                                                     1, params={"checks": 28})
-            residuals = residuals[:, 0]
-            matched = residuals <= min(85**2, float(np.quantile(residuals, .72)))
-            if matched.sum() < 40:
-                return None
-            first = moved[matched]
-            second = self.surface[indices[matched, 0]]
-            pivot, target = first.mean(axis=0), second.mean(axis=0)
-            u, _, vt = np.linalg.svd((first - pivot).T @ (second - target))
-            adjust = vt.T @ u.T
-            if np.linalg.det(adjust) < 0:
-                return None
-            yaw += math.atan2(adjust[1, 0], adjust[0, 0])
-            x, y = (np.array((x, y)) - pivot) @ adjust.T + target
+            if time.monotonic() >= deadline or not valid.any():
+                return
+            a, b = np.cos(yaw), np.sin(yaw)
+            rotations = np.column_stack((a, b, -b, a)).reshape(-1, 2, 2)
+            moved = source @ rotations + xy[:, None, :]
+            ids, squared = self.tree.knnSearch(np.ascontiguousarray(moved.reshape(-1, 2), dtype=np.float32),
+                                               1, params={"checks": 28})
+            squared = squared.reshape(len(seeds), -1)
+            ordered = np.partition(squared, (lower, lower + 1), axis=1)
+            quantile = ordered[:, lower] + (rank - lower) * (ordered[:, lower + 1] - ordered[:, lower])
+            matched = squared <= np.minimum(85**2, quantile)[:, None]
+            counts = matched.sum(axis=1)
+            valid &= counts >= 40
+            weight = matched[:, :, None]
+            targets = self.surface[ids.reshape(len(seeds), -1)]
+            size = np.maximum(1, counts[:, None])
+            pivot = (moved * weight).sum(axis=1) / size
+            center = (targets * weight).sum(axis=1) / size
+            first = (moved - pivot[:, None, :]) * weight
+            second = targets - center[:, None, :]
+            u, _, vt = np.linalg.svd(first.transpose(0, 2, 1) @ second)
+            adjust = vt.transpose(0, 2, 1) @ u.transpose(0, 2, 1)
+            valid &= np.linalg.det(adjust) >= 0
+            yaw = yaw + np.arctan2(adjust[:, 1, 0], adjust[:, 0, 0])
+            xy = (adjust @ (xy - pivot)[:, :, None])[:, :, 0] + center
+        if time.monotonic() < deadline:
+            yield from np.column_stack((xy[valid], yaw[valid]))
+
+    def _neighbors(self, rotated: np.ndarray, lidar: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ids, squared = self.tree.knnSearch(np.ascontiguousarray(rotated + lidar, dtype=np.float32),
+                                           1, params={"checks": 28})
+        return ids[:, 0], squared[:, 0]
+
+    def _wall_axes(self, indices: np.ndarray, squared: np.ndarray):
+        normals, on_wall = self.wall_normals
+        ids = np.unique(indices[squared <= 35**2])
+        support = normals[ids[on_wall[ids]]]
+        strengths, axes = np.linalg.eigh(support.T @ support)
+        if strengths[-1] > 0:
+            return axes, np.clip((strengths / strengths[-1] - .18) / .14, 0, 1)
+        return None
+
+    def _fit(self, source: np.ndarray, guess: Pose, alignment, constrain_motion: bool,
+             *, verify_projection: bool = False) -> _Match | None:
+        x, y, yaw = alignment
+        prior = np.array(guess.lidar()[:2])
         lidar = np.array((x, y))
         shift = np.linalg.norm(lidar - prior)
         turn = abs(yaw_delta(yaw, guess.yaw))
         if shift > 75 or turn > math.radians(10):
             return None
         a, b = math.cos(yaw), math.sin(yaw)
-        moved = source @ ((a, b), (-b, a)) + lidar
-        indices, residuals = self.tree.knnSearch(np.ascontiguousarray(moved, dtype=np.float32), 1,
-                                                  params={"checks": 28})
-        residuals = residuals[:, 0]
+        rotated = source @ ((a, b), (-b, a))
+        indices, residuals = self._neighbors(rotated, lidar)
+        axes, weak = None, False
+        if constrain_motion or verify_projection:
+            basis = self._wall_axes(indices, residuals)
+            if basis is None:
+                return None
+            axes, weight = basis
+            weak = weight[0] < .75
+        if constrain_motion:
+            # A wall constrains displacement across it. Preserve the motion prior along weak axes.
+            lidar = prior + axes @ ((axes.T @ (lidar - prior)) * weight)
+            if verify_projection and weight[0] < 1:
+                indices, residuals = self._neighbors(rotated, lidar)
+                shift = np.linalg.norm(lidar - prior)
+                basis = self._wall_axes(indices, residuals)
+                if basis is None:
+                    return None
+                axes, checked_weight = basis
+                weak |= checked_weight[0] < .75
         inliers = (residuals <= 70**2).mean()
         error = math.sqrt(float(np.median(residuals)))
-        if inliers >= .58 and error <= 33:
-            self.full_support = True
-        elif (shift > 32 or turn > math.radians(4) or inliers < .45
-              or not self._has_wall_support(indices[:, 0], residuals, lidar)):
+        supported = inliers >= .58 and error <= 33
+        if not supported and (verify_projection or shift > 32 or turn > math.radians(4) or inliers < .45
+                              or not self._has_wall_support(indices, residuals, np.array((x, y)))):
             return None
-        if constrain_motion:
-            normals, on_wall = self.wall_normals
-            ids = np.unique(indices[residuals <= 35**2, 0])
-            support = normals[ids[on_wall[ids]]]
-            strengths, axes = np.linalg.eigh(support.T @ support)
-            if strengths[-1] == 0:
-                return None
-            # A wall constrains displacement across it. Preserve the motion prior along weak axes.
-            weight = np.clip((strengths / strengths[-1] - .18) / .14, 0, 1)
-            lidar = prior + axes @ ((axes.T @ (lidar - prior)) * weight)
-            self.full_support &= bool(weight[0] >= .75)
-            x, y = lidar
         # The lattice expands many poses from this result. Keep its scalar math on the Python float path.
-        return Pose(float(x) - AXLE_TO_LIDAR*math.cos(yaw), float(y) - AXLE_TO_LIDAR*math.sin(yaw), yaw), error
+        pose = Pose(float(lidar[0]) - AXLE_TO_LIDAR*a, float(lidar[1]) - AXLE_TO_LIDAR*b, float(yaw))
+        return _Match(pose, error, bool(supported and not weak), axes)
+
+    def _seed_poses(self, source: np.ndarray, guess: Pose) -> np.ndarray:
+        dx, dy, da = self._offsets.T
+        headings = guess.yaw + np.radians(da)
+        a, b = np.cos(headings)[:, None], np.sin(headings)[:, None]
+        x, y = source.T
+        world_x = a*(x + AXLE_TO_LIDAR) - b*y + guess.x + dx[:, None]
+        world_y = b*(x + AXLE_TO_LIDAR) + a*y + guess.y + dy[:, None]
+        gx = np.rint((world_x - self.grid.origin[0]) / CELL_MM).astype(int)
+        gy = np.rint((world_y - self.grid.origin[1]) / CELL_MM).astype(int)
+        inside = (0 <= gx) & (gx < self.grid.w) & (0 <= gy) & (gy < self.grid.h)
+        residual = np.full(gx.shape, 75.0)
+        residual[inside] = np.minimum(self.distance_to_wall[gy[inside], gx[inside]], 75)
+        chosen = np.argsort(residual.mean(axis=1) + self._offset_cost)[:4]
+        return np.column_stack((guess.x + dx[chosen] + a[chosen, 0]*AXLE_TO_LIDAR,
+                                guess.y + dy[chosen] + b[chosen, 0]*AXLE_TO_LIDAR, headings[chosen]))
+
+    def recover(self, points: np.ndarray, guess: Pose, deadline: float) -> tuple[Pose, float] | None:
+        self.full_support = False
+        if time.monotonic() >= deadline:
+            return None
+        ranges = np.linalg.norm(points, axis=1)
+        useful = (ranges > 250) & (ranges < 2600)
+        cloud = points[useful]
+        source = cloud[::2]
+        if len(source) < 48:
+            return None
+        matches = []
+        for alignment in self._align(source, self._seed_poses(cloud[::3], guess), deadline):
+            if time.monotonic() >= deadline:
+                return None
+            if match := self._fit(source, guess, alignment, True, verify_projection=True):
+                matches.append(match)
+        if not matches:
+            return None
+        best = min(matches, key=lambda match: match.error)
+        lidar = np.array(best.pose.lidar()[:2])
+        angle_resolution = math.atan2(CELL_MM, float(np.median(ranges[useful][::2])))
+        for match in matches:
+            if match.error > best.error + CELL_MM / 4:
+                continue
+            weak, across = best.axes.T @ (np.array(match.pose.lidar()[:2]) - lidar)
+            if (abs(across) > CELL_MM or (best.full_support and abs(weak) > CELL_MM)
+                    or abs(yaw_delta(match.pose.yaw, best.pose.yaw)) > angle_resolution
+                    or not self.grid.clear(match.pose)):
+                return None
+        if not best.full_support:
+            direction = best.axes[:, 0]
+            lidar += direction * (direction @ (np.array(guess.lidar()[:2]) - lidar))
+            # The weak-axis anchor is the final pose. Check its actual fit and footprint.
+            anchored = self._fit(source, guess, (*lidar, best.pose.yaw), False, verify_projection=True)
+            if anchored is None or not self.grid.clear(anchored.pose) or time.monotonic() >= deadline:
+                return None
+            return anchored.pose, anchored.error
+        if time.monotonic() >= deadline:
+            return None
+        self.full_support = best.full_support
+        return best.pose, best.error

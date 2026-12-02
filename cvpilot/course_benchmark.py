@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 from hashlib import sha256
 import json
 import math
@@ -21,6 +22,7 @@ BENCHMARK_DIRECTORY = Path("/var/lib/pi-tractor/course/runs")
 MODES = ("fixed", "rolling")
 SOFTWARE_FILES = ("course_benchmark.py", "course_map.py", "course_speed.py",
                   "course_trial.py", "lidar_nav.py", "mapped_course.py", "bev_segmentation.py")
+SPEED_TOLERANCE = .15
 
 
 def quantiles(values):
@@ -255,6 +257,10 @@ def run_summary(directory: Path) -> dict:
     return json.loads((directory / "summary.json").read_text(encoding="utf-8"))
 
 
+def follows_target(rate, target):
+    return abs(rate - target) <= SPEED_TOLERANCE * target
+
+
 def propose_profile(directories: list[Path]) -> dict:
     from course_map import TURN_RADII
     from course_speed import curvature
@@ -285,7 +291,7 @@ def propose_profile(directories: list[Path]) -> dict:
         measured = [row["chassis"]["measured_encoder_rate"] for row in events if row["event"] == "scan"
                     and row.get("chassis", {}).get("target_encoder_rate") == target]
         coast = summary["metrics"]["zero_ack_to_stop_mm"]["max"]
-        if not measured or not .85 * target <= median(measured) <= 1.15 * target or coast is None:
+        if not measured or not follows_target(median(measured), target) or coast is None:
             raise ValueError(f"{directory} lacks measured travel at target or a confirmed coast distance")
         turn = max(curvature(row["steer"], TURN_RADII) for row in commands)
         radius = round(1 / turn, 3) if turn else 2500
@@ -316,22 +322,55 @@ def write_profile(path: Path, content: bytes) -> None:
         name.unlink(missing_ok=True)
 
 
+def measured_fitted_bands(trace: Path, targets: list[int]) -> set[int]:
+    observed = {target: [] for target in targets}
+    request = 0
+    for row in read_events(trace):
+        if row["event"] == "command" and row["accepted"]:
+            request = row["target_cnt_s"]
+            if request > targets[-1] + .5:
+                return set()
+        elif row["event"] == "brake":
+            request = 0
+        elif row["event"] == "scan" and request > 0 and row.get("pose") is not None:
+            state = row.get("chassis", {})
+            if state.get("target_encoder_rate") != request:
+                continue
+            band = targets[bisect_left(targets, request - .5)]
+            speed = state.get("measured_encoder_rate")
+            if follows_target(request, band) and isinstance(speed, (int, float)) and math.isfinite(speed):
+                observed[band].append(speed)
+    return {band for band, speeds in observed.items() if speeds and follows_target(median(speeds), band)}
+
+
 def promote_profile(baseline: Path, candidate: Path, destination: Path) -> dict:
     reference, result = run_summary(baseline), run_summary(candidate)
     decision = compare(reference, result)
     decision["promoted"] = False
     if not decision["candidate_faster"] or result.get("mode") != "rolling":
         return decision
+    line = result.get("line_sha256")
+    if line != reference.get("line_sha256"):
+        decision["reason"] = "Speed promotion requires the same fitted lap line"
+        return decision
+    if line and any(sha256((run / "line.npz").read_bytes()).hexdigest() != line for run in (baseline, candidate)):
+        raise ValueError("The archived lap line has changed")
     content = (candidate / "speed-calibration.json").read_bytes()
     profile = json.loads(content)
     if (sha256(content).hexdigest() != result.get("speed_calibration_sha256")
             or profile["chassis_sha256"] != result.get("chassis_sha256")):
         raise ValueError("The candidate has no matching archived speed calibration")
-    bands = {row["target_cnt_s"] for row in profile["bands"]}
-    used = {row["target_cnt_s"] for row in read_events(candidate / "trace.jsonl")
-            if row["event"] == "command" and row["accepted"] and row["target_cnt_s"] > 0}
-    if not bands or bands != used:
-        decision["reason"] = "The field run must exercise each proposed band"
+    bands = sorted({row["target_cnt_s"] for row in profile["bands"]})
+    trace = candidate / "trace.jsonl"
+    if line and bands:
+        used = measured_fitted_bands(trace, bands)
+        decision["unverified_speed_bands"] = sorted(set(bands) - used)
+    else:
+        used = {row["target_cnt_s"] for row in read_events(trace)
+                if row["event"] == "command" and row["accepted"] and row["target_cnt_s"] > 0}
+    if not bands or set(bands) != used:
+        decision["reason"] = ("The field run did not verify measured wheel speed near every fitted speed band"
+                              if line else "The field run must exercise each proposed band")
         return decision
     if destination.exists():
         current = destination.read_bytes()
@@ -352,6 +391,7 @@ class CourseBenchmark:
     def __init__(self, root: Path, source: Path, mode: str, *, execute: bool):
         root.mkdir(parents=True, exist_ok=True)
         self.directory = Path(mkdtemp(prefix=f"{mode}-", dir=root))
+        self.input_map = self.directory / "input-map.npz"
         self.map = self.directory / "map.npz"
         self.trace = self.directory / "trace.jsonl"
         self.metadata = {"format": 2, "run_id": self.directory.name, "mode": mode,
@@ -362,7 +402,7 @@ class CourseBenchmark:
                                            for name in SOFTWARE_FILES}}
         if source.is_file():
             data = source.read_bytes()
-            (self.directory / "input-map.npz").write_bytes(data)
+            self.input_map.write_bytes(data)
             self.map.write_bytes(data)
             self.metadata["map_sha256"] = sha256(data).hexdigest()
         (self.directory / "summary.json").write_text(json.dumps({**self.metadata, "status": "incomplete"}) + "\n",

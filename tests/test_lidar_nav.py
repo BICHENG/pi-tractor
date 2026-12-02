@@ -18,11 +18,11 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
+    from course_map import AXLE_TO_LIDAR, CELL_MM, TURN_RADII, LapLine, Map, Pose, Primitive, Registration, move, plan, scan_points
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
-    from lidar_nav import CourseEvidence, NoForwardArc, drive_laps, line_command, local_drive, recover_lane, start_on_straight, wall_steer
+    from lidar_nav import CourseEvidence, Laps, NoForwardArc, drive_laps, line_command, local_drive, recover_lane, start_on_straight, wall_steer
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
@@ -52,6 +52,17 @@ class LidarNavigationTest(unittest.TestCase):
     def test_three_continuous_laps_stop_once_at_start(self):
         self.check_laps("fixed", ())
 
+    def test_fixed_reference_laps_follow_the_fitted_line_and_preserve_its_input_map(self):
+        self.check_laps("fixed", (), fitted=True)
+
+    def test_lap_crossing_can_be_away_from_parking(self):
+        laps = Laps(Pose(0, 300, 0), 1, 3, gate=Pose(0, 0, 0))
+        laps.previous = Pose(-20, 0, 0)
+        laps.turned = math.tau
+        on_race_line = Pose(20, 0, 0)
+        self.assertEqual(laps.observe(on_race_line), .5)
+        self.assertFalse(laps.at_home(on_race_line))
+
     def test_start_line_leaves_room_to_stop_before_the_corner(self):
         wall = {"mm": 281, "heading_deg": 2.2}
         straight = {"course": {"right": wall, "segments": [[1900, -250, 1900, 280]]}}
@@ -65,12 +76,13 @@ class LidarNavigationTest(unittest.TestCase):
         self.check_laps("rolling", (60,))
         self.check_laps("rolling", (60, 65))
 
-    def check_laps(self, mode, blocked_scans):
+    def check_laps(self, mode, blocked_scans, *, fitted=False):
         home = Pose(0, 0, 0)
         idle = {"count": 0, "status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0,
                 "motor_pwm": 0, "motor_enable": 0}
         moving = {**idle, "target_encoder_rate": 530, "measured_encoder_rate": 530}
         points = np.empty((0, 2))
+        radius = 450 if fitted else 700
         turns = iter(np.arange(.05, 3 * math.tau + .091, .05))
         scan = {"course": {"right": {"mm": 320, "heading_deg": 0}, "front_mm": 2000, "segments": []}}
         runner = Mock(pose=home, scan=scan, radii=TURN_RADII, previous_steer=0,
@@ -84,7 +96,7 @@ class LidarNavigationTest(unittest.TestCase):
 
         def step(_deadline, **_scan_options):
             angle = next(turns)
-            runner.pose = Pose(700 * math.sin(angle), 700 * (1 - math.cos(angle)), angle)
+            runner.pose = Pose(radius * math.sin(angle), radius * (1 - math.cos(angle)), angle)
             runner.scan = {**scan, "scan_monotonic_ns": round(angle * 1e9)}
             return points, moving, time.monotonic() + .1
 
@@ -97,6 +109,7 @@ class LidarNavigationTest(unittest.TestCase):
             return local_drive(*args, **kwargs)
 
         slam = Mock()
+        slam.grid = self.grid
         slam.fuse.return_value = False
         start_match = Mock()
         start_match.locate.side_effect = lambda cloud, pose: (pose, 2)
@@ -107,7 +120,15 @@ class LidarNavigationTest(unittest.TestCase):
             gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
                                       reply_json=lambda reply: reply)
             args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark=mode, direction="ccw",
-                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None)
+                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None, reference=None)
+            if fitted:
+                args.reference = root
+                args.map.write_bytes(b"original input map")
+                args.line = root / "line.npz"
+                angle = np.linspace(0, math.tau, 400, endpoint=False)
+                radius_m = radius / 1000
+                np.savez(args.line, s_m=angle * radius_m, x_m=radius_m * np.sin(angle), y_m=radius_m * (1-np.cos(angle)),
+                         yaw_rad=angle, curvature_m_inv=np.full_like(angle, 1 / radius_m), lap_length_m=math.tau * radius_m)
             with patch("course_benchmark.Queue", return_value=Queue()):
                 benchmark = CourseBenchmark(root / "runs", args.map, mode, execute=True)
             with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
@@ -129,6 +150,11 @@ class LidarNavigationTest(unittest.TestCase):
                 self.assertGreater(runner.drive.call_count, 300)
                 self.assertEqual(benchmark.summary["laps"], 3)
                 self.assertEqual(len(benchmark.summary["lap_times_ms"]), 3)
+                if fitted:
+                    self.assertEqual({command.args[1] for command in runner.drive.call_args_list}, {530})
+                    self.assertTrue(all(-1 <= command.args[0] < 0 for command in runner.drive.call_args_list))
+                    self.assertEqual(args.map.read_bytes(), b"original input map")
+                    slam.evidence.save.assert_called_once()
 
     def test_arc_steers_around_a_close_obstacle_or_stops(self):
         runner = Mock(radii=TURN_RADII)
@@ -153,10 +179,12 @@ class LidarNavigationTest(unittest.TestCase):
                                         SpeedBand(2000, 2350, 125, 1 / 850),
                                         SpeedBand(2500, 3050, 125, 1 / 1200)))
         runner = Mock(pose=Pose(*line.xy[-1], line.yaw[-1]), radii=TURN_RADII)
-        steer, cross_track, heading, target = line_command(line, runner, calibration)
+        pace = calibration.plan_line(line.stations, line.bends, line.length)
+        steer, cross_track, heading, target, _ = line_command(line, runner, calibration, pace)
         self.assertAlmostEqual(steer, -.345)
         self.assertAlmostEqual(line.peak_steering(TURN_RADII), .345)
-        self.assertEqual((cross_track, heading, target), (0, 0, 2000))
+        self.assertEqual((cross_track, heading, target), (0, 0, 2282))
+        self.assertEqual(line_command(line, runner, calibration, pace, finishing=True)[-2], 1116)
 
     def test_slanted_wall_still_calls_for_a_turn(self):
         scan = {"course": {"right": None, "segments": [[150, -400, 550, 400]]}}
@@ -204,6 +232,38 @@ class LidarNavigationTest(unittest.TestCase):
         runner.registration_error_mm = 12
         self.assertEqual(rate(), 2000)
 
+    def test_fitted_line_can_use_a_high_band_with_a_verified_forward_sweep(self):
+        calibration = SpeedCalibration((SpeedBand(1000, 1400, 55, 1 / 345),
+                                        SpeedBand(1500, 2100, 70, 1 / 345),
+                                        SpeedBand(2500, 3050, 125, 1 / 400)), mapped_line=True)
+        runner = Mock(radii=TURN_RADII, registration_valid=True, registration_full_support=False,
+                      registration_error_mm=18, previous_steer=0)
+        runner.feasible.return_value = True
+        state = {"measured_encoder_rate": 0, "target_encoder_rate": 0}
+        points = np.empty((0, 2))
+
+        def target(ceiling=math.inf):
+            return local_drive(runner, points, -.65, state, time.monotonic() + .15, calibration,
+                               lateral_error_mm=38, heading_error=math.radians(8), speed_ceiling=ceiling)[1]
+
+        self.assertEqual(target(), 2500)
+        self.assertEqual(target(1750), 1750)
+        self.assertEqual(calibration.current_limits(1700, 1750), (calibration.bands[-1].stopping, 1 / 345))
+        runner.feasible.side_effect = lambda points, travel, steer, margin: travel <= 195
+        self.assertEqual(target(), 1000)
+
+    def test_speed_limit_prepares_before_the_same_section_on_each_lap(self):
+        calibration = SpeedCalibration((SpeedBand(1000, 1400, 55, 1 / 345),
+                                        SpeedBand(2500, 3050, 125, 1 / 400)),
+                                       mapped_line=True, line_limits=((5140, 5360, 1500),),
+                                       line_sha256="fitted")
+        calibration.check_line("fitted", 6140)
+        with self.assertRaisesRegex(ValueError, "different fitted line"):
+            calibration.check_line("previous", 6140)
+        self.assertEqual(calibration.line_rate(5220, 6140), 1500)
+        self.assertEqual(calibration.line_rate(5100, 6140), calibration.line_rate(5400, 6140))
+        self.assertGreater(calibration.line_rate(5100, 6140), 1500)
+        self.assertEqual(calibration.line_rate(4500, 6140), 2500)
     def test_high_speed_keeps_curvature_limited_correction_while_slowing(self):
         calibration = SpeedCalibration((SpeedBand(530, 950, 35, 1/345),
                                         SpeedBand(1000, 1450, 55, 1/345),
@@ -384,6 +444,53 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertIsNotNone(registration.locate(np.repeat(wall_pair, 2, axis=0), guess))
         self.assertTrue(registration.full_support)
 
+    def test_recovered_scan_preserves_time_to_send_before_the_old_command_expires(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.radii, runner.grid = self.pose, TURN_RADII, self.grid
+        runner.passage = None
+        runner.seq, runner.count, runner.previous_steer, runner.on_pose = 0, 0, 0, None
+        runner.drive_until = 10.08
+        state = {"measured_encoder_rate": 2000, "count": 0, "aux_button_seq": 0, "aux_sensor_done_seq": 0}
+        runner.initial, runner.state = state, Mock(return_value=state)
+        runner.registration = Mock()
+        runner.registration.locate.return_value = None
+        runner.registration.recover.return_value = self.pose, 9
+        frame = {"sequence": 1, "points": [(0, 600)], "course": {"forward_deg": 0, "fov_deg": 180}, "hz": 10}
+        with patch("mapped_course.fetch_scan", return_value=(frame, 10.18)), \
+                patch("mapped_course.time.monotonic", return_value=10.01):
+            _, _, valid = runner.next_scan(10.22)
+        self.assertEqual(valid, 10.18)
+        self.assertAlmostEqual(runner.registration.recover.call_args.args[-1], 10.045)
+
+        runner.control = Mock()
+        with patch("mapped_course.time.monotonic", return_value=10.081):
+            with self.assertRaisesRegex(TrialBlocked, "too late to continue"):
+                runner.drive(0, 2000, valid)
+        runner.control.set_control.assert_not_called()
+
+    def test_two_equally_good_wall_matches_cannot_restart_drive(self):
+        y = np.arange(-460, 500, CELL_MM)
+        x = np.arange(340, 840, CELL_MM)
+        first = np.vstack((np.column_stack((np.full_like(y, 820), y)),
+                           np.column_stack((x, np.full_like(x, 480)))))
+        second = first + 60
+        scan = np.repeat(first - (AXLE_TO_LIDAR, 0), 2, axis=0)
+        prior = Pose(30, 30, 0)
+        for walls, expected in ((first, (0, 0)), (second, (60, 60)), (np.vstack((first, second)), None)):
+            occupied = np.zeros_like(self.grid.occupied)
+            occupied[10, 18:54] = True  # A distant wall outside this scan.
+            gx, gy = ((walls - self.grid.origin) // CELL_MM).T
+            occupied[gy, gx] = True
+            registration = Registration(Map(~occupied, occupied, self.grid.origin))
+            match = registration.recover(scan, prior, math.inf)
+            if expected is None:
+                self.assertIsNone(match)
+            else:
+                self.assertIsNotNone(match)
+                pose, error = match
+                np.testing.assert_allclose((pose.x, pose.y), expected, atol=1e-6)
+                self.assertAlmostEqual(error, 0)
+
     def test_course_search_does_not_accept_a_path_after_its_deadline(self):
         now = 0
 
@@ -517,6 +624,10 @@ class LidarNavigationTest(unittest.TestCase):
         finish.assert_called_once_with(self.pose, state)
         runner.drive.assert_not_called()
         runner.halt.assert_called_once_with(hold_steering=True)
+        runner.next_scan.reset_mock()
+        self.assertIsNone(runner.follow([Primitive(target, 300, 0)], on_progress=finish,
+                                       origin=self.pose, initial_scan=runner.next_scan.return_value))
+        runner.next_scan.assert_not_called()
 
     def test_speed_calibration_rejects_a_changed_chassis_and_unmeasured_rates(self):
         with TemporaryDirectory() as directory:

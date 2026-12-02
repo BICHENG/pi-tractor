@@ -391,13 +391,15 @@ class Registration:
     def locate(self, points: np.ndarray, guess: Pose, *, constrain_motion: bool = False) -> tuple[Pose, float] | None:
         self.full_support = False
         ranges = np.linalg.norm(points, axis=1)
-        source = points[(ranges > 250) & (ranges < 2600)][::2]
-        if len(source) < 48:
-            return None
-        for alignment in self._align(source, np.array([guess.lidar()])):
-            if match := self._fit(source, guess, alignment, constrain_motion):
-                self.full_support = match.full_support
-                return match.pose, match.error
+        # A moving vehicle can still match the nearby map when new distant returns enter the scan.
+        for range_limit in (2600, 2100) if constrain_motion else (2600,):
+            source = points[(ranges > 250) & (ranges < range_limit)][::2]
+            if len(source) < 48:
+                break
+            for alignment in self._align(source, np.array([guess.lidar()])):
+                if match := self._fit(source, guess, alignment, constrain_motion):
+                    self.full_support = match.full_support and range_limit == 2600
+                    return match.pose, match.error
         return None
 
     def _align(self, source: np.ndarray, seeds: np.ndarray, deadline: float = math.inf):
@@ -470,7 +472,7 @@ class Registration:
         if constrain_motion:
             # A wall constrains displacement across it. Preserve the motion prior along weak axes.
             lidar = prior + axes @ ((axes.T @ (lidar - prior)) * weight)
-            if verify_projection and weight[0] < 1:
+            if weight[0] < 1:
                 indices, residuals = self._neighbors(rotated, lidar)
                 shift = np.linalg.norm(lidar - prior)
                 basis = self._wall_axes(indices, residuals)

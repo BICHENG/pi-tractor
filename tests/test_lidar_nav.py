@@ -55,6 +55,40 @@ class LidarNavigationTest(unittest.TestCase):
     def test_fixed_reference_laps_follow_the_fitted_line_and_preserve_its_input_map(self):
         self.check_laps("fixed", (), fitted=True)
 
+    def test_joining_the_fitted_line_counts_only_complete_laps(self):
+        self.check_laps("fixed", (), fitted=True, start_angle=.45)
+
+    def test_parked_pose_tolerates_intermittent_wall_alignment_outliers(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.count, runner.on_pose = self.pose, 42, None
+        state = {"status": "ok", "count": 42, "motor_enable": 0, "motor_pwm": 0,
+                 "measured_encoder_rate": 0, "target_encoder_rate": 0}
+        positions = iter([0, 0, 0, 0, 25] * 5)
+
+        def scan(*_args, **_kwargs):
+            position = next(positions, None)
+            if position is None:
+                return None
+            runner.pose = Pose(self.pose.x, position, self.pose.yaw)
+            return (), state, 0.
+
+        runner.next_scan = scan
+        _, stopped = runner.settle(initial=True)
+        self.assertEqual(runner.pose, self.pose)
+        self.assertEqual(stopped["count"], 42)
+
+    def test_registration_rejects_a_pose_that_loses_support_after_motion_projection(self):
+        origin = (-800, -800)
+        occupied = np.zeros((160, 200), dtype=bool)
+        x = np.arange(300, 2300, CELL_MM)
+        side = np.column_stack((x, np.full_like(x, 480)))
+        end = np.column_stack((np.full(9, 1500), np.arange(-80, 100, CELL_MM)))
+        ix, iy = ((np.vstack((side, end)) - origin) // CELL_MM).T
+        occupied[iy, ix] = True
+        registration = Registration(Map(~occupied, occupied, origin))
+        points = np.repeat(np.vstack((side, np.repeat(end, 40, axis=0))), 2, axis=0)
+        self.assertIsNone(registration.locate(points, Pose(-21, 0, 0), constrain_motion=True))
+
     def test_lap_crossing_can_be_away_from_parking(self):
         laps = Laps(Pose(0, 300, 0), 1, 3, gate=Pose(0, 0, 0))
         laps.previous = Pose(-20, 0, 0)
@@ -76,14 +110,16 @@ class LidarNavigationTest(unittest.TestCase):
         self.check_laps("rolling", (60,))
         self.check_laps("rolling", (60, 65))
 
-    def check_laps(self, mode, blocked_scans, *, fitted=False):
+    def check_laps(self, mode, blocked_scans, *, fitted=False, start_angle=0):
         home = Pose(0, 0, 0)
         idle = {"count": 0, "status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0,
                 "motor_pwm": 0, "motor_enable": 0}
         moving = {**idle, "target_encoder_rate": 530, "measured_encoder_rate": 530}
         points = np.empty((0, 2))
         radius = 450 if fitted else 700
-        turns = iter(np.arange(.05, 3 * math.tau + .091, .05))
+        launch = Pose(radius * math.sin(start_angle), radius * (1 - math.cos(start_angle)), start_angle)
+        crossings = 4 if start_angle else 3
+        turns = iter(np.arange(start_angle + .05, crossings * math.tau + .091, .05))
         scan = {"course": {"right": {"mm": 320, "heading_deg": 0}, "front_mm": 2000, "segments": []}}
         runner = Mock(pose=home, scan=scan, radii=TURN_RADII, previous_steer=0,
                       registration_valid=True, registration_error_mm=8)
@@ -91,7 +127,7 @@ class LidarNavigationTest(unittest.TestCase):
         runner.state.return_value = idle
 
         def settle(**kwargs):
-            runner.pose = home
+            runner.pose = launch if kwargs.get("initial") else home
             return points, idle
 
         def step(_deadline, **_scan_options):
@@ -132,7 +168,7 @@ class LidarNavigationTest(unittest.TestCase):
             with patch("course_benchmark.Queue", return_value=Queue()):
                 benchmark = CourseBenchmark(root / "runs", args.map, mode, execute=True)
             with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
-                  patch("lidar_nav.load_slam", return_value=(slam, home)), patch("lidar_nav.FieldRun", return_value=runner),
+                  patch("lidar_nav.load_slam", return_value=(slam, launch)), patch("lidar_nav.FieldRun", return_value=runner),
                   patch("lidar_nav.CourseEvidence"), patch("lidar_nav.scan_points", return_value=points),
                   patch("lidar_nav.Preview"), patch("lidar_nav.Registration", return_value=start_match),
                   patch("lidar_nav.DEFAULT_CALIBRATION", root / "unused-profile.json"),
@@ -147,7 +183,7 @@ class LidarNavigationTest(unittest.TestCase):
             if len(blocked_scans) > 1:
                 self.assertEqual(benchmark.summary["status"], "blocked")
             else:
-                self.assertGreater(runner.drive.call_count, 300)
+                self.assertGreater(runner.drive.call_count, 425 if start_angle else 300)
                 self.assertEqual(benchmark.summary["laps"], 3)
                 self.assertEqual(len(benchmark.summary["lap_times_ms"]), 3)
                 if fitted:

@@ -9,6 +9,7 @@ from configparser import ConfigParser
 import json
 import math
 from pathlib import Path
+from statistics import median
 import time
 
 import numpy as np
@@ -181,8 +182,9 @@ class FieldRun:
             match = (self.registration.locate(points, guess, constrain_motion=True)
                      if self.passage is None else self.registration.locate(points, guess))
             recovered = False
+            drive_limit = math.inf if stationary(state) else self.drive_until
             if match is None and self.passage is None:
-                retry_until = min(deadline, valid_until, self.drive_until) - DRIVE_RESERVE_S
+                retry_until = min(deadline, valid_until, drive_limit) - DRIVE_RESERVE_S
                 if time.monotonic() < retry_until:
                     match = self.registration.recover(points, guess, retry_until)
                     recovered = match is not None
@@ -205,7 +207,7 @@ class FieldRun:
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
             self.registration_full_support = self.registration_valid and self.registration.full_support
-            self.recovered_drive_by = min(valid_until, self.drive_until) if recovered else math.inf
+            self.recovered_drive_by = min(valid_until, drive_limit) if recovered else math.inf
             self.count = state["count"]
             self.scan = scan
             if self.on_pose is not None and not anchored:
@@ -277,6 +279,7 @@ class FieldRun:
         start = time.monotonic()
         deadline = start + (4 if initial else 2)
         reference = self.pose, self.count
+        needed = 16 if initial else 5
         stable = []
         while time.monotonic() < deadline:
             result = self.next_scan(deadline, require_clear=require_clear, parked_reference=reference)
@@ -289,17 +292,16 @@ class FieldRun:
             if state["count"] != reference[1]:
                 stable.clear()
                 reference = self.pose, state["count"]
-            stable.append((self.pose, state["count"]))
-            needed = 16 if initial else 5
+            stable.append(self.pose)
+            stable = stable[-(needed + needed // 2):]
             if len(stable) >= needed:
-                x0, c0 = stable[-needed]
-                if all(math.hypot(p.x - x0.x, p.y - x0.y) <= 15
-                       and abs(yaw_delta(p.yaw, x0.yaw)) <= math.radians(2.5) and c == c0
-                       for p, c in stable[-needed:]):
-                    poses = [item[0] for item in stable[-needed:]]
-                    self.pose = Pose(sum(p.x for p in poses) / needed,
-                                     sum(p.y for p in poses) / needed,
-                                     x0.yaw + sum(yaw_delta(p.yaw, x0.yaw) for p in poses) / needed)
+                yaw = self.pose.yaw
+                center = Pose(median(p.x for p in stable), median(p.y for p in stable),
+                              yaw + median(yaw_delta(p.yaw, yaw) for p in stable))
+                close = [math.hypot(p.x - center.x, p.y - center.y) <= 15
+                         and abs(yaw_delta(p.yaw, center.yaw)) <= math.radians(2.5) for p in stable]
+                if sum(close) >= needed and any(close[-3:]):
+                    self.pose = center
                     record("map_pose", x=round(self.pose.x), y=round(self.pose.y),
                            yaw=round(math.degrees(self.pose.yaw), 1), count=state["count"])
                     self.previous_steer = 0.0
@@ -308,7 +310,6 @@ class FieldRun:
                     if self.on_pose is not None:
                         self.on_pose(self.pose)
                     return points, state
-                stable.pop(0)
         raise TrialBlocked("The parked pose is unstable")
 
     def drive(self, steer: float, rate: float, valid_until: float) -> None:

@@ -611,9 +611,10 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         benchmark.metadata["parking_travel_mm"] = sum(step.travel for step in dock_path)
     laps.previous = start_pose
     laps.trace[0] = [start_pose.x, start_pose.y, start_pose.yaw]
-    if line is not None and (line.direction != laps.direction or not laps.at_home(start_pose)):
+    count_laps = line is None or laps.at_home(start_pose)
+    if line is not None and line.direction != laps.direction:
         raise TrialBlocked("The chassis must face the fitted line from its straight start")
-    if not start_on_straight(runner.scan, laps.direction, runner.radii):
+    if line is None and not start_on_straight(runner.scan, laps.direction, runner.radii):
         raise TrialBlocked("The start and finish need a straight section")
     start_registration = None
     if line is None:
@@ -644,6 +645,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             benchmark.metadata["target_rate_cnt_s"] = calibration.bands[-1].target
             launch_rate = calibration.bands[0].target
         desired, lateral, heading, ceiling, _ = line_command(line, runner, calibration, pace)
+        if not count_laps and heading > 25:
+            raise TrialBlocked("The chassis must face the fitted line from its straight start")
         local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed,
                     lateral_error_mm=lateral, heading_error=math.radians(heading),
                     speed_ceiling=min(ceiling, launch_rate))
@@ -697,14 +700,16 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                         raise TrialBlocked("The final lap did not connect to the starting position")
                     crossing_ns = previous_ns + round(crossing * (stamp - previous_ns))
                     duration = round((crossing_ns - last_crossing) / 1e6, 3)
-                    laps.times.append(duration)
                     laps.turned -= math.tau
                     last_crossing = crossing_ns
                     recovery_used = False
-                    benchmark.emit("lap", lap=len(laps.times), lap_ms=duration, crossing_monotonic_ns=crossing_ns)
-                    if len(laps.times) == laps.target:
-                        status, reason = "lap_completed", None
-                        break
+                    if count_laps:
+                        laps.times.append(duration)
+                        benchmark.emit("lap", lap=len(laps.times), lap_ms=duration, crossing_monotonic_ns=crossing_ns)
+                        if len(laps.times) == laps.target:
+                            status, reason = "lap_completed", None
+                            break
+                    count_laps = True
             previous_ns = stamp
             if line is None:
                 desired = wall_steer(runner.scan, laps.direction, runner.radii)
@@ -811,8 +816,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         finally:
             runner.release()
     if status == "lap_completed" and (not parked or not laps.at_home(runner.pose) or
-                                     (dock_acceptance is not None and not dock_acceptance.reached(runner.pose)) or
-                                     (line is not None and not start_on_straight(runner.scan, laps.direction, runner.radii))):
+                                     (dock_acceptance is not None and not dock_acceptance.reached(runner.pose))):
         status, reason = "blocked", "The chassis did not stop in the start area"
     if status == "lap_completed":
         benchmark.emit("finish_confirmation", count=state["count"],

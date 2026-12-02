@@ -14,12 +14,13 @@ import numpy as np
 
 from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Goal, Map, Passage, Pose, Registration,
                         move, plan, scan_points, yaw_delta)
-from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
+from course_trial import SCAN_DEADLINE_S, TrialBlocked, fetch_scan, stationary, steering_request
 
 COUNTS_PER_MM = 4.85
 FORWARD_RATE = 530
 FORWARD_STOP_MM = 48
 FORWARD_LOOKAHEAD_MM = 55
+FORWARD_COAST_MM = 27  # Rounded up from the last moving sample to the measured stop.
 LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
 REVERSE_COMMAND_S = 0.65
@@ -278,7 +279,7 @@ class FieldRun:
                 result = self.next_scan(time.monotonic() + .15)
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
-                points, _, valid = result
+                points, state, valid = result
                 if self.passage.reached(self.pose):
                     return
                 x, y = self.pose.x, self.pose.y
@@ -298,16 +299,21 @@ class FieldRun:
                 pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 travel = min(FORWARD_LOOKAHEAD_MM, math.hypot(dx, dy))
+                rate = max(FORWARD_RATE, abs(state["measured_encoder_rate"])) / COUNTS_PER_MM
+                stopping = max(FORWARD_STOP_MM, rate * SCAN_DEADLINE_S + FORWARD_COAST_MM)
                 options = []
                 candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
-                for candidate in candidates:
-                    if not self.feasible(points, max(FORWARD_STOP_MM, travel), candidate, margin=LIVE_CLEARANCE_MM):
-                        continue
-                    expected = move(self.pose, travel, candidate, self.radii)
-                    alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
-                    cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
-                            + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
-                    options.append((cost, candidate))
+                for sweep in dict.fromkeys((max(stopping, travel), stopping)):
+                    for candidate in candidates:
+                        if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM):
+                            continue
+                        expected = move(self.pose, min(travel, sweep), candidate, self.radii)
+                        alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
+                        cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
+                                + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
+                        options.append((cost, candidate))
+                    if options:
+                        break
                 if not options:
                     raise TrialBlocked("Live clearance requires a new forward path")
                 steering = min(options)[1]

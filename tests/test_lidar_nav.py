@@ -3,6 +3,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 
 HAS_VISION_LIBRARIES = all(importlib.util.find_spec(name) for name in ("cv2", "numpy"))
@@ -10,9 +11,11 @@ if HAS_VISION_LIBRARIES:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "cvpilot"))
     import numpy as np
 
-    from course_map import CELL_MM, TURN_RADII, Map, Pose
+    from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive
+    from course_route import CourseRoute
     from course_trial import TrialBlocked
     from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan
+    from mapped_course import FieldRun
 
 
 class StraightGoals:
@@ -75,6 +78,44 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertEqual(target, far)
         self.assertGreater(sum(step.travel for step in path), 650)
         self.assertTrue(target.reached(path[-1].end))
+
+    def test_saved_route_requires_a_full_winding_and_start_line_crossing(self):
+        home = Pose(0, 0, 0)
+        trace = np.array([(0, 0, 0), (1300, 0, 0), (1300, 1400, math.pi/2),
+                          (0, 1400, math.pi), (0, 0, 0)])
+        route = CourseRoute(trace, home, 1)
+        finish = Pose(100, 0, 0)
+        self.assertFalse(route.done(finish, trace))
+        self.assertFalse(route.advance(finish))
+        for gate in route.gates:
+            self.assertTrue(route.advance(gate.pose))
+
+        self.assertFalse(route.done(finish, [(0, 0, 0), (75, 0, 0), (100, 0, 0)]))
+        self.assertFalse(route.done(Pose(-100, 0, 0), trace))
+        self.assertTrue(route.done(finish, trace))
+
+    def test_short_forward_departure_requires_measured_stopping_distance(self):
+        end = Pose(100, 0, 0)
+        path = [Primitive(end, 100, 0)]
+        for rate in (530, 1100):
+            with self.subTest(rate=rate), patch("mapped_course.record"):
+                runner = FieldRun.__new__(FieldRun)
+                runner.pose = Pose(0, 0, 0)
+                runner.radii = TURN_RADII
+                runner.passage = Waypoint(end.x, end.y, end.yaw, radius=1)
+                runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, 1))
+                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep == 48)
+                runner.drive = Mock(side_effect=lambda *args: setattr(runner, "pose", end))
+                runner.halt = Mock()
+
+                if rate == 530:
+                    runner.follow(path)
+                    runner.drive.assert_called_once()
+                else:
+                    with self.assertRaises(TrialBlocked):
+                        runner.follow(path)
+                    runner.drive.assert_not_called()
+                runner.halt.assert_called_once()
 
 
 if __name__ == "__main__":

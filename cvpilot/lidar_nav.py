@@ -201,13 +201,13 @@ class Laps:
         return (math.hypot(pose.x - mark.x, pose.y - mark.y) <= START_RADIUS_MM
                 and abs(yaw_delta(pose.yaw, mark.yaw)) <= math.radians(25))
 
-    def observe(self, pose: Pose) -> float | None:
+    def observe(self, pose: Pose, *, joining: bool = False) -> float | None:
         previous, self.previous = self.previous, pose
         self.turned += self.direction * yaw_delta(pose.yaw, previous.yaw)
         if math.hypot(pose.x - self.trace[-1][0], pose.y - self.trace[-1][1]) >= 8:
             self.trace.append([pose.x, pose.y, pose.yaw])
         before, after = self.along(previous), self.along(pose)
-        if self.turned >= math.tau - math.radians(40) and before < 0 <= after and self.near(self.gate, pose):
+        if (joining or self.turned >= math.tau - math.radians(40)) and before < 0 <= after and self.near(self.gate, pose):
             return -before / (after - before)
         return None
 
@@ -754,7 +754,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             stamp = runner.scan.get("scan_monotonic_ns") or time.monotonic_ns()
             if last_crossing is not None and stationary(state):
                 raise TrialBlocked("The chassis stopped before the last lap")
-            crossing = laps.observe(pose)
+            crossing = laps.observe(pose, joining=not count_laps)
             if crossing is not None and last_crossing is not None and previous_ns < stamp:
                 match = (pose, runner.registration_error_mm) if start_registration is None else start_registration.locate(points, pose)
                 if match is not None and laps.near(laps.gate, match[0]):
@@ -762,7 +762,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                         raise TrialBlocked("The final lap did not connect to the starting position")
                     crossing_ns = previous_ns + round(crossing * (stamp - previous_ns))
                     duration = round((crossing_ns - last_crossing) / 1e6, 3)
-                    laps.turned -= math.tau
+                    laps.turned = laps.turned - math.tau if count_laps else 0.0
                     last_crossing = crossing_ns
                     recovery_used = False
                     if count_laps:

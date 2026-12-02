@@ -57,7 +57,7 @@ class LidarNavigationTest(unittest.TestCase):
         self.check_laps("fixed", (), fitted=True)
 
     def test_joining_the_fitted_line_counts_only_complete_laps(self):
-        self.check_laps("fixed", (), fitted=True, start_angle=.45)
+        self.check_laps("fixed", (), fitted=True, start_angle=math.pi)
 
     def test_parked_pose_tolerates_intermittent_wall_alignment_outliers(self):
         runner = FieldRun.__new__(FieldRun)

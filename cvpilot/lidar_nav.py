@@ -176,6 +176,8 @@ class MapPreview:
         self.lap_ms: int | None = None
         self.whole_lap = False
         self.speed = deque(maxlen=1500)
+        self.speed_bucket: int | None = None
+        self.peak_cnt_s = 0
         self.stop_counts = {"planned": 0, "protection": 0}
         self.last_stop = None
         self.update_grid(evidence)
@@ -197,8 +199,17 @@ class MapPreview:
             return
         elapsed = self.elapsed_ms(time.monotonic())
         target, measured = round(target), round(measured)
-        if force or not self.speed or elapsed - self.speed[-1][0] >= 200 or target != self.speed[-1][1]:
-            self.speed.append((elapsed, target, measured))
+        sample = (elapsed, target, measured)
+        self.peak_cnt_s = max(self.peak_cnt_s, abs(measured))
+        bucket = elapsed // 200
+        if force or not self.speed or target != self.speed[-1][1]:
+            self.speed.append(sample)
+            self.speed_bucket = None
+        elif self.speed_bucket != bucket:
+            self.speed.append(sample)
+            self.speed_bucket = bucket
+        elif abs(measured) > abs(self.speed[-1][2]):
+            self.speed[-1] = sample
 
     def note_stop(self, kind: str, reason: str | None = None, *, moved: bool = False) -> None:
         if self.started_at is None:
@@ -262,6 +273,7 @@ class MapPreview:
                 "elapsed_ms": self.elapsed_ms(now), "lap_ms": self.lap_ms,
                 "gates": [route.index, len(route.gates)] if route is not None else None,
                 "stops": self.stop_counts, "last_stop": self.last_stop, "speed": list(self.speed),
+                "peak_cnt_s": self.peak_cnt_s,
             }
         body = json.dumps(payload, separators=(",", ":"))
         for path in (self.live_path, self.saved_path) if checkpoint else (self.live_path,):

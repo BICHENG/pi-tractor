@@ -165,6 +165,12 @@ class LidarNavigationTest(unittest.TestCase):
             preview.start_run(state, whole_lap=True)
             now = 100.05
             preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=250))
+            now = 100.10
+            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=500))
+            now = 100.13
+            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=800))
+            now = 100.17
+            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=620))
             now = 100.30
             preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=620))
             now = 101.
@@ -180,7 +186,8 @@ class LidarNavigationTest(unittest.TestCase):
             preview.status = "lap_completed"
             preview.publish(pose, checkpoint=True)
             data = json.loads(preview.saved_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["run"]["speed"], [[0, 0, 0], [50, 530, 250], [300, 530, 620], [3900, 0, 0]])
+        self.assertEqual(data["run"]["speed"], [[0, 0, 0], [50, 530, 250], [130, 530, 800], [300, 530, 620], [3900, 0, 0]])
+        self.assertEqual(data["run"]["peak_cnt_s"], 800)
         self.assertEqual(data["run"]["stops"], {"planned": 1, "protection": 1})
         self.assertEqual(data["run"]["last_stop"], {"kind": "blocked", "reason": "No verified departure", "elapsed_ms": 1000})
         self.assertEqual((data["run"]["elapsed_ms"], data["run"]["lap_ms"]), (3900, 3500))

@@ -111,6 +111,8 @@ select{height:34px;border:1px solid #d1d5db;background:#fff;padding:0 8px}
 .map-key.dash{border-top-style:dashed}
 .lidar-run{min-width:0;margin:0;border:1px solid #d1d5db;background:#fff;padding:14px}
 .lidar-run h3{font-size:15px;margin:0 0 10px}
+.lidar-speed-heading{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:0 8px}
+#lidarRunPeak{color:#566675;font-size:12px}
 .lidar-run-readout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0 0 12px}
 .lidar-run-readout dt,.lidar-stop-label{color:#566675;font-size:12px}
 .lidar-run-readout dd{margin:3px 0 0;font-size:16px;font-variant-numeric:tabular-nums}
@@ -317,7 +319,7 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
           <div><dt>区段停车</dt><dd id="lidarRunPlannedStops">—</dd></div>
           <div><dt>保护停车</dt><dd id="lidarRunProtectionStops">—</dd></div>
         </dl>
-        <h3 id="lidarSpeedHeading">编码器速度（cnt/s）</h3>
+        <div class="lidar-speed-heading"><h3 id="lidarSpeedHeading">编码器速度（cnt/s）</h3><span id="lidarRunPeak" hidden></span></div>
         <canvas id="lidarSpeedPlot" role="img" aria-label="编码器目标与实测速度随时间变化"></canvas>
         <ul class="lidar-map-legend" aria-label="速度图例">
           <li><span class="map-key dash" style="--map-color:#7558a2"></span>目标</li>
@@ -1177,6 +1179,8 @@ function updateLidarRun(){
   text("lidarRunLap", lidarDuration(run.lap_ms));
   text("lidarRunPlannedStops", run.stops?.planned ?? "—");
   text("lidarRunProtectionStops", run.stops?.protection ?? "—");
+  $("lidarRunPeak").hidden = !Number.isFinite(run.peak_cnt_s);
+  if(!$("lidarRunPeak").hidden) text("lidarRunPeak", `实测峰值 ${run.peak_cnt_s}`);
   const stop = run.last_stop;
   $("lidarRunStop").hidden = !stop;
   if(stop){

@@ -302,7 +302,7 @@ class LidarNavigationTest(unittest.TestCase):
         gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)), CourseGate(Pose(840, 0, 0), finish=True))
         scan = np.empty((0, 2))
         for condition, reason in (
-            ("ready", ""), ("late", "unavailable within stopping distance"),
+            ("ready", ""), ("late", ""),
             ("bad_seam", "does not join the verified endpoint"), ("lidar_lost", "LiDAR sweeps timed out"),
         ):
             with self.subTest(condition=condition), patch("mapped_course.record"), patch("lidar_nav.record"):
@@ -343,6 +343,12 @@ class LidarNavigationTest(unittest.TestCase):
                     runner.follow(window.path, continuation=rolling)
                     appended.assert_called_once()
                     self.assertGreater(runner.pose.x, 750)
+                elif condition == "late":
+                    self.assertEqual(runner.follow(window.path, continuation=rolling),
+                                     "Waiting for the next verified route at the waypoint")
+                    self.assertTrue(window.target.reached(runner.pose))
+                    self.assertLess(runner.pose.x + FORWARD_COAST_MM, window.path[-1].end.x + 85)
+                    appended.assert_not_called()
                 else:
                     with self.assertRaisesRegex(TrialBlocked, reason):
                         runner.follow(window.path, continuation=rolling)
@@ -352,6 +358,39 @@ class LidarNavigationTest(unittest.TestCase):
                     runner.drive.assert_not_called()
                 else:
                     runner.drive.assert_called()
+                runner.halt.assert_called_once()
+
+    def test_short_path_can_finish_while_waiting_only_with_a_clear_braking_arc(self):
+        end = move(self.pose, 52, 0)
+        path = [Primitive(end, 52, 0)]
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked), patch("mapped_course.record"):
+                runner = FieldRun.__new__(FieldRun)
+                runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+                runner.previous_steer = 0
+                runner.passage = Waypoint(end.x, end.y, end.yaw, radius=12)
+                rate = 0
+                until = time.monotonic() + 1
+
+                def fresh_scan(_deadline):
+                    runner.pose = move(runner.pose, rate / (10 * COUNTS_PER_MM), 0)
+                    points = np.array([(150, 0)]) if blocked else np.empty((0, 2))
+                    return points, {"measured_encoder_rate": rate}, until
+
+                def drive(_steer, requested, _valid):
+                    nonlocal rate
+                    rate = requested
+
+                runner.next_scan, runner.drive, runner.halt = fresh_scan, Mock(side_effect=drive), Mock()
+                if blocked:
+                    with self.assertRaisesRegex(TrialBlocked, "Live clearance requires a new forward path"):
+                        runner.follow(path, continuation=Mock(return_value=None), deadline=until)
+                    runner.drive.assert_not_called()
+                else:
+                    self.assertEqual(runner.follow(path, continuation=Mock(return_value=None), deadline=until),
+                                     "Waiting for the next verified route at the waypoint")
+                    self.assertTrue(runner.passage.reached(runner.pose))
+                    self.assertEqual({call.args[1] for call in runner.drive.call_args_list}, {530})
                 runner.halt.assert_called_once()
 
     def test_speed_calibration_rejects_a_changed_chassis_and_unmeasured_rates(self):

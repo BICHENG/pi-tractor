@@ -1050,9 +1050,9 @@ def run(args: argparse.Namespace) -> int:
                             planner, grid, route.gates, runner.radii, window, end,
                             on_append=lambda pose, steps: preview.set_path(pose, steps, runner.radii, append=True))
                         continuation.prefetch(runner.pose, points)
-                    runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
-                                  on_progress=record_gate if route is not None else None, continuation=continuation,
-                                  speed_calibration=calibration if route is not None else None)
+                    stop_reason = runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
+                                                on_progress=record_gate if route is not None else None, continuation=continuation,
+                                                speed_calibration=calibration if route is not None else None)
             except TrialBlocked as error:
                 stop_kind, stop_reason = "replan", str(error)
                 record("replan", reason=stop_reason)

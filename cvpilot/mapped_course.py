@@ -327,7 +327,7 @@ class FieldRun:
         return elapsed, reason
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
-               on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> None:
+               on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> str | None:
         samples = [self.pose]
         stations = [0.0]
         commands = [path[0].steer]
@@ -363,8 +363,8 @@ class FieldRun:
                         append_steps(steps)
                         if terminal:
                             continuation = None
-                if continuation is None and self.passage.reached(self.pose):
-                    return
+                if self.passage.reached(self.pose):
+                    return "Waiting for the next verified route at the waypoint" if continuation is not None else None
                 x, y = self.pose.x, self.pose.y
                 index = min(range(index, min(index + 11, len(samples))),
                             key=lambda i: ((samples[i].x - x)**2 + (samples[i].y - y)**2
@@ -396,8 +396,6 @@ class FieldRun:
                         stations, curvatures, index, error=registration_error,
                         tracking=tracking_error, heading=abs(yaw_delta(self.pose.yaw, closest.yaw)),
                         seconds_left=min(valid, deadline)-time.monotonic()))
-                if continuation is not None and remaining <= stopping:
-                    raise TrialBlocked("The next route segment is unavailable within stopping distance")
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
                 scheduled = commands[min(index + 2, len(commands) - 1)]
                 options = []
@@ -405,9 +403,9 @@ class FieldRun:
                     request = FORWARD_RATE if band is None else band.target
                     braking = stopping if band is None else max(stopping, band.stopping)
                     curve_limit = allowed_curvature if band is None else min(allowed_curvature, band.curvature)
-                    if continuation is not None and remaining <= braking:
-                        continue
                     if band is not None and band is not speed_calibration.bands[0]:
+                        if continuation is not None and remaining <= braking:
+                            continue
                         end = bisect_right(stations, stations[index] + band.preview, lo=index + 1)
                         margin = LIVE_CLEARANCE_MM + (30 if request > 1000 else 18)
                         if not live_corridor_clear(points, self.pose, samples[index:end:2], margin):
@@ -429,6 +427,7 @@ class FieldRun:
                     travel = min(lookahead, math.hypot(dx, dy))
                     candidates = (scheduled,) if fixed_steering else (
                         pursuit, scheduled, self.previous_steer, -1, -.65, -.32, 0, .32, .65, 1)
+                    # At low speed, the checked braking arc can extend past the waypoint while the suffix is pending.
                     for sweep in dict.fromkeys((max(braking, travel), braking)):
                         for candidate in dict.fromkeys(candidates):
                             if curvature(candidate, self.radii) > curve_limit:

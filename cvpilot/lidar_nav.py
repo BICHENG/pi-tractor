@@ -519,7 +519,8 @@ def plan_course_gate(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], index
             raise TrialBlocked("The route planning deadline expired")
         if path and live_path_clear(points, pose, path, radii):
             end = path[-1].end
-            return Waypoint(end.x, end.y, end.yaw, radius=26), abs(yaw_delta(end.yaw, pose.yaw)) > math.pi/4, path
+            corner = bool(abs(yaw_delta(end.yaw, pose.yaw)) > math.pi/4)
+            return Waypoint(end.x, end.y, end.yaw, radius=26), corner, path
     raise TrialBlocked("No swept path through the next two saved course gates")
 
 
@@ -551,7 +552,7 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
             return forward_sweep(grid, pose, radii, points, travel, steer)
 
         # A single path through multiple gates can be verified without searching again at every crossing pose.
-        for last in range(through - 1, first_gate, -1):
+        for last in range(through - 1, first_gate - 1, -1):
             path, _ = plan(grid, pose, GatePassage(gates[last], grid, radii), radii=radii,
                            step_mm=52, max_nodes=3200, heuristic_weight=1.65, first_step=first_step,
                            clearance_cost=cost, deadline=min(deadline, time.monotonic() + 1.0))
@@ -566,8 +567,8 @@ def plan_course_window(grid: Map, pose: Pose, gates: tuple[CourseGate, ...], fir
                 entry = step.end
             if crossing == last + 1 and live_path_clear(points, pose, path, radii) and time.monotonic() < deadline:
                 target = Waypoint(entry.x, entry.y, entry.yaw, radius=26)
-                return CourseWindow(pose, first_gate, crossing, target,
-                                    abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4, tuple(path))
+                corner = bool(abs(yaw_delta(entry.yaw, pose.yaw)) > math.pi/4)
+                return CourseWindow(pose, first_gate, crossing, target, corner, tuple(path))
     target, corner, path = plan_course_gate(grid, pose, gates, first_gate, radii, points, deadline=deadline)
     observed = map_points(points, pose)
     next_gate = first_gate + 1

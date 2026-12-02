@@ -94,6 +94,29 @@ class LidarNavigationTest(unittest.TestCase):
             check_reverse_sweep(self.grid, self.pose, Waypoint(-55, 0, 0),
                                 Primitive(Pose(-55, 0, 0), -55, 0), points, 10)
 
+    def test_scan_can_recover_after_one_rejected_registration(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.radii, runner.grid = self.pose, TURN_RADII, self.grid
+        runner.passage = Waypoint(100, 0, 0)
+        runner.seq, runner.count, runner.previous_steer, runner.on_pose = 0, 0, 0, None
+        state = {"measured_encoder_rate": 0, "count": 0, "aux_button_seq": 0, "aux_sensor_done_seq": 0}
+        runner.initial, runner.state = state, Mock(return_value=state)
+        runner.registration = Mock()
+        runner.registration.locate.side_effect = [None, (self.pose, 9)]
+        frame = {"points": [(0, 600)], "course": {"forward_deg": 0}, "hz": 10}
+        finished = time.monotonic() + 1
+        with patch("mapped_course.fetch_scan", side_effect=[(dict(frame, sequence=1), 0), (dict(frame, sequence=2), finished)]):
+            points, _, valid = runner.next_scan(finished)
+        np.testing.assert_equal(points, [[600, 0]])
+        self.assertEqual((runner.seq, valid, runner.registration_error_mm), (2, finished, 9))
+
+        runner.registration.locate.side_effect = None
+        runner.registration.locate.return_value = None
+        with patch("mapped_course.fetch_scan", return_value=(dict(frame, sequence=3), 0)), \
+                patch("mapped_course.time.monotonic", side_effect=[0.0, 1.0]):
+            with self.assertRaisesRegex(TrialBlocked, "could not register"):
+                runner.next_scan(.5)
+
     def test_course_search_does_not_accept_a_path_after_its_deadline(self):
         now = 0
 
@@ -210,7 +233,7 @@ class LidarNavigationTest(unittest.TestCase):
                 runner.radii = TURN_RADII
                 runner.previous_steer = 0
                 runner.passage = Waypoint(end.x, end.y, end.yaw, radius=1)
-                runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, 1))
+                runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, time.monotonic()+1))
                 runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep <= 55)
                 runner.drive = Mock(side_effect=lambda *args: setattr(runner, "pose", end))
                 runner.halt = Mock()
@@ -264,6 +287,16 @@ class LidarNavigationTest(unittest.TestCase):
             with self.assertRaisesRegex(TrialBlocked, "First gate is unreachable"):
                 plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
                                    time.monotonic() + 2, gate_count=2)
+
+    def test_a_verified_first_gate_can_be_followed_while_the_next_is_unavailable(self):
+        gates = (CourseGate(Pose(250, 0, 0)), CourseGate(Pose(540, 1700, 0), finish=True))
+        pose = Pose(self.pose.x, self.pose.y, np.float64(self.pose.yaw))
+        with patch("lidar_nav.plan_course_gate", side_effect=TrialBlocked("Fallback is unavailable")):
+            window = plan_course_window(self.grid, pose, gates, 0, TURN_RADII, np.empty((0, 2)),
+                                        time.monotonic() + 3, gate_count=2)
+        self.assertEqual(window.next_gate, 1)
+        self.assertTrue(gates[0].contains(window.path[-1].end))
+        self.assertEqual(json.dumps(window.corner), "false")
 
     def test_rolling_path_joins_while_driving_or_stops_within_its_checked_prefix(self):
         gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)), CourseGate(Pose(840, 0, 0), finish=True))

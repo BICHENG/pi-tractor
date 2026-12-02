@@ -142,6 +142,7 @@ class FieldRun:
 
     def next_scan(self, deadline: float, *, require_clear: bool = True,
                   parked_reference: tuple[Pose, int] | None = None) -> tuple[np.ndarray, dict, float] | None:
+        registration_failed = False
         while time.monotonic() < deadline:
             scan, valid_until = fetch_scan()
             if not scan or scan["sequence"] == self.seq:
@@ -160,7 +161,8 @@ class FieldRun:
             points = scan_points(scan, rate, self.previous_steer, radii)
             match = self.registration.locate(points, guess)
             if match is None:
-                raise TrialBlocked("Live LiDAR could not register to the map")
+                registration_failed = True
+                continue
             if require_clear and (not self.grid.clear(match[0]) or not self.passage.allows(match[0])):
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
@@ -169,6 +171,8 @@ class FieldRun:
             if self.on_pose is not None and not anchored:
                 self.on_pose(self.pose)
             return points, state, valid_until
+        if registration_failed:
+            raise TrialBlocked("Live LiDAR could not register to the map")
         return None
 
     def lock(self) -> None:
@@ -346,7 +350,8 @@ class FieldRun:
             deadline = time.monotonic() + 32
         try:
             while time.monotonic() < deadline:
-                result = self.next_scan(min(deadline, time.monotonic() + .15))
+                # A rejected revolution can be replaced by the next one. The chassis still enforces the last drive deadline.
+                result = self.next_scan(min(deadline, time.monotonic() + .24))
                 if result is None:
                     raise TrialBlocked("LiDAR sweeps timed out")
                 points, state, valid = result
@@ -447,7 +452,10 @@ class FieldRun:
                         speed_calibration.check_chassis()
                     except ValueError as error:
                         raise TrialBlocked(str(error)) from error
-                self.drive(steering, request, min(valid, deadline))
+                valid_until = min(valid, deadline)
+                if time.monotonic() >= valid_until:
+                    continue
+                self.drive(steering, request, valid_until)
                 cycles += 1
                 if cycles == 1 or cycles % 5 == 0:
                     record("forward", x=round(x), y=round(y),

@@ -733,12 +733,13 @@ void ChassisDaemon::set_target_encoder_rate_locked(double target_rate, const Cha
         return;
     }
 
-    if (drive_control_active_ && std::abs(drive_target_rate_ - target_rate) < 0.001) {
+    const int motor_direction = target_rate > 0.0 ? 1 : -1;
+    if (drive_control_active_ && drive_direction_ == motor_direction) {
+        drive_target_rate_ = target_rate;
         return;
     }
 
     const double target = std::abs(target_rate);
-    const int motor_direction = target_rate > 0.0 ? 1 : -1;
     const int count_sign = target_rate > 0.0 ?
         config.drive_pid.forward_count_sign : config.drive_pid.reverse_count_sign;
     const int deadband_pwm = target_rate > 0.0 ?

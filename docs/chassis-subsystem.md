@@ -216,6 +216,8 @@ max_pwm = 255
 
 WebUI 的 PID 面板可以保存 `feedforward_pwm/kp/ki/kd`。保存动作直接写入 `/root/config/chassis.ini`，随后让正在运行的 `chassisd` 执行 `reload_config`。如果当前正在定速且目标仍在允许范围内，控制会继续跑并使用新参数。死区扫描只用于找到起步 PWM，保存后写入同一个 `[drive.pid]` 段。速度是否好用，直接看目标 `cnt/s`、实测 `cnt/s` 和实时 PWM。
 
+同方向调整目标速度时，`chassisd` 沿用 PID 积分和当前输出。速度指令归零时立即执行停车短刹。
+
 轮径、轮距、每毫米计数和真实米每秒换算放在 ROS/运动测量层。`chassisd` 的速度目标保持为 `cnt/s`。
 
 ## ROS 使用

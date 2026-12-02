@@ -145,6 +145,46 @@ class CourseBenchmarkTest(unittest.TestCase):
             self.assertEqual(active.read_bytes(), candidate)
             self.assertEqual((root / (active.name + ".previous")).read_bytes(), old)
 
+    def test_same_line_continuous_promotion_needs_measured_speed_for_every_band(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixed, rolling = root / "fixed", root / "rolling"
+            line = b"recorded lap line"
+            for run in (fixed, rolling):
+                run.mkdir()
+                (run / "line.npz").write_bytes(line)
+            line_hash = sha256(line).hexdigest()
+            profile = b'{"chassis_sha256":"chassis","bands":[{"target_cnt_s":530},{"target_cnt_s":1500},{"target_cnt_s":2000}]}'
+            active = root / "open-line.json"
+            (rolling / "speed-calibration.json").write_bytes(profile)
+            common = {"source": "field", "recording_complete": True, "map_sha256": "same", "line_sha256": line_hash,
+                      "chassis_sha256": "chassis", "direction": "ccw", "target_laps": 3, "start_pose": [0, 0, 0],
+                      "status": "lap_completed", "parked": True}
+            reference = dict(common, mode="fixed", lap_times_ms=[6100] * 3)
+            candidate = dict(common, mode="rolling", lap_times_ms=[3500] * 3, speed_calibration_sha256=sha256(profile).hexdigest())
+            (fixed / "summary.json").write_text(json.dumps(reference))
+            (rolling / "summary.json").write_text(json.dumps(candidate))
+
+            def record(high_speed):
+                rows = []
+                for target, measured in ((510, 504), (1420, 1446), (1940, high_speed)):
+                    rows.append({"event": "command", "target_cnt_s": target, "accepted": True})
+                    rows.append({"event": "scan", "pose": [0, 0, 0],
+                                 "chassis": {"measured_encoder_rate": measured, "target_encoder_rate": target}})
+                (rolling / "trace.jsonl").write_text("\n".join(map(json.dumps, rows)))
+
+            record(1520)
+            decision = promote_profile(fixed, rolling, active)
+            self.assertFalse(decision["promoted"])
+            self.assertEqual(decision["unverified_speed_bands"], [2000])
+            self.assertFalse(active.exists())
+            record(1870)
+            (fixed / "summary.json").write_text(json.dumps(dict(reference, line_sha256="changed")))
+            self.assertFalse(promote_profile(fixed, rolling, active)["promoted"])
+            (fixed / "summary.json").write_text(json.dumps(reference))
+            self.assertTrue(promote_profile(fixed, rolling, active)["promoted"])
+            self.assertEqual(active.read_bytes(), profile)
+
 
 if __name__ == "__main__":
     unittest.main()

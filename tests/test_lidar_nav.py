@@ -52,6 +52,9 @@ class LidarNavigationTest(unittest.TestCase):
     def test_three_continuous_laps_stop_once_at_start(self):
         self.check_laps("fixed", ())
 
+    def test_fixed_reference_laps_follow_the_fitted_line_and_preserve_its_input_map(self):
+        self.check_laps("fixed", (), fitted=True)
+
     def test_lap_crossing_can_be_away_from_parking(self):
         laps = Laps(Pose(0, 300, 0), 1, 3, gate=Pose(0, 0, 0))
         laps.previous = Pose(-20, 0, 0)
@@ -73,12 +76,13 @@ class LidarNavigationTest(unittest.TestCase):
         self.check_laps("rolling", (60,))
         self.check_laps("rolling", (60, 65))
 
-    def check_laps(self, mode, blocked_scans):
+    def check_laps(self, mode, blocked_scans, *, fitted=False):
         home = Pose(0, 0, 0)
         idle = {"count": 0, "status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0,
                 "motor_pwm": 0, "motor_enable": 0}
         moving = {**idle, "target_encoder_rate": 530, "measured_encoder_rate": 530}
         points = np.empty((0, 2))
+        radius = 450 if fitted else 700
         turns = iter(np.arange(.05, 3 * math.tau + .091, .05))
         scan = {"course": {"right": {"mm": 320, "heading_deg": 0}, "front_mm": 2000, "segments": []}}
         runner = Mock(pose=home, scan=scan, radii=TURN_RADII, previous_steer=0,
@@ -92,7 +96,7 @@ class LidarNavigationTest(unittest.TestCase):
 
         def step(_deadline, **_scan_options):
             angle = next(turns)
-            runner.pose = Pose(700 * math.sin(angle), 700 * (1 - math.cos(angle)), angle)
+            runner.pose = Pose(radius * math.sin(angle), radius * (1 - math.cos(angle)), angle)
             runner.scan = {**scan, "scan_monotonic_ns": round(angle * 1e9)}
             return points, moving, time.monotonic() + .1
 
@@ -105,6 +109,7 @@ class LidarNavigationTest(unittest.TestCase):
             return local_drive(*args, **kwargs)
 
         slam = Mock()
+        slam.grid = self.grid
         slam.fuse.return_value = False
         start_match = Mock()
         start_match.locate.side_effect = lambda cloud, pose: (pose, 2)
@@ -115,7 +120,15 @@ class LidarNavigationTest(unittest.TestCase):
             gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
                                       reply_json=lambda reply: reply)
             args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark=mode, direction="ccw",
-                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None)
+                                   laps=3, seconds=10, speed_calibration=None, speed=530, line=None, reference=None)
+            if fitted:
+                args.reference = root
+                args.map.write_bytes(b"original input map")
+                args.line = root / "line.npz"
+                angle = np.linspace(0, math.tau, 400, endpoint=False)
+                radius_m = radius / 1000
+                np.savez(args.line, s_m=angle * radius_m, x_m=radius_m * np.sin(angle), y_m=radius_m * (1-np.cos(angle)),
+                         yaw_rad=angle, curvature_m_inv=np.full_like(angle, 1 / radius_m), lap_length_m=math.tau * radius_m)
             with patch("course_benchmark.Queue", return_value=Queue()):
                 benchmark = CourseBenchmark(root / "runs", args.map, mode, execute=True)
             with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
@@ -137,6 +150,11 @@ class LidarNavigationTest(unittest.TestCase):
                 self.assertGreater(runner.drive.call_count, 300)
                 self.assertEqual(benchmark.summary["laps"], 3)
                 self.assertEqual(len(benchmark.summary["lap_times_ms"]), 3)
+                if fitted:
+                    self.assertEqual({command.args[1] for command in runner.drive.call_args_list}, {530})
+                    self.assertTrue(all(-1 <= command.args[0] < 0 for command in runner.drive.call_args_list))
+                    self.assertEqual(args.map.read_bytes(), b"original input map")
+                    slam.evidence.save.assert_called_once()
 
     def test_arc_steers_around_a_close_obstacle_or_stops(self):
         runner = Mock(radii=TURN_RADII)

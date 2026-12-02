@@ -15,7 +15,7 @@ import time
 import cv2
 import numpy as np
 
-from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, read_events
+from course_benchmark import BENCHMARK_DIRECTORY, MODES, CourseBenchmark, read_events, run_summary
 from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, LapLine, Map, ParkingSpot, Pose, Registration,
                         arc_offsets, assemble, move, plan, scan_points, yaw_delta)
 from course_speed import COUNTS_PER_MM, DEFAULT_CALIBRATION, FORWARD_COAST_MM, SpeedCalibration, curvature, stopping_distance
@@ -464,13 +464,13 @@ def local_drive(runner: FieldRun, points, desired: float, state: dict, valid_unt
     raise NoForwardArc("No forward arc with verified braking clearance")
 
 
-def line_command(line: LapLine, runner: FieldRun, calibration: SpeedCalibration, pace, *, finishing: bool = False):
+def line_command(line: LapLine, runner: FieldRun, calibration: SpeedCalibration | None, pace, *, finishing: bool = False):
     desired, lateral, heading, station = line.track(runner.pose, runner.radii)
     if lateral > 105:
         raise TrialBlocked("The chassis left the verified lap line")
-    ceiling = pace[station]
+    ceiling = pace[station] if pace is not None else math.inf
     remaining = line.length - line.stations[station]
-    if finishing:
+    if finishing and calibration is not None:
         approach = PARK_APPROACH_MM if line.parking != line.start else 0
         ceiling = min(ceiling, calibration.rate_at_distance(max(0, remaining - approach)))
     return desired, lateral, math.degrees(heading), ceiling, remaining
@@ -512,7 +512,7 @@ def return_to_start(args, benchmark: CourseBenchmark) -> int:
     fitted = LapLine(args.line or DEFAULT_MAP.with_name("open-line.npz"))
     spot = ParkingSpot(fitted.parking)
     settled_spot = ParkingSpot(fitted.parking, radius_mm=70)
-    slam, runner, _, points, initial = stationary_localization(args.map, benchmark)
+    slam, runner, _, points, initial = stationary_localization(benchmark.input_map, benchmark)
     start = runner.pose
     laps = Laps(spot.pose, fitted.direction, 0)
     laps.previous = start
@@ -578,12 +578,12 @@ def return_to_start(args, benchmark: CourseBenchmark) -> int:
 def drive_laps(args, benchmark: CourseBenchmark) -> int:
     from a733_chassis_ws import DEFAULT_CONFIG
 
-    slam, runner, scans, points, state = stationary_localization(args.map, benchmark)
+    slam, runner, scans, points, state = stationary_localization(benchmark.input_map, benchmark)
     initial = state
     start_pose = runner.pose
     line = None
     if args.line is not None:
-        if not args.map.is_file():
+        if not benchmark.input_map.is_file():
             raise TrialBlocked("A fitted lap line requires its saved map")
         data = args.line.read_bytes()
         stored_line = benchmark.directory / "line.npz"
@@ -633,16 +633,20 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         calibration = SpeedCalibration.load(stored, DEFAULT_CONFIG, runner.max_rate, mapped_line=line is not None)
         if line is not None:
             calibration.check_line(benchmark.metadata["line_sha256"], line.length)
+    pace = None
     if line is None:
         desired = wall_steer(runner.scan, laps.direction, runner.radii)
         local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed)
     else:
-        pace = calibration.plan_line(line.stations, line.bends, line.length)
+        launch_rate = args.speed
+        if calibration is not None:
+            pace = calibration.plan_line(line.stations, line.bends, line.length)
+            benchmark.metadata["target_rate_cnt_s"] = calibration.bands[-1].target
+            launch_rate = calibration.bands[0].target
         desired, lateral, heading, ceiling, _ = line_command(line, runner, calibration, pace)
-        benchmark.metadata["target_rate_cnt_s"] = calibration.bands[-1].target
         local_drive(runner, points, desired, state, time.monotonic() + .13, calibration, forward_rate=args.speed,
                     lateral_error_mm=lateral, heading_error=math.radians(heading),
-                    speed_ceiling=min(ceiling, calibration.bands[0].target))
+                    speed_ceiling=min(ceiling, launch_rate))
     if not args.execute:
         benchmark.finish("verified_departure", parked=True, laps=0)
         return 0
@@ -714,8 +718,9 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
                 finishing = len(laps.times) == laps.target - 1 and laps.turned > 5
                 desired, lateral, heading, speed_ceiling, remaining = line_command(
                     line, runner, calibration, pace, finishing=finishing)
-                departure_mm = max(0, state["count"] - initial["count"]) / COUNTS_PER_MM
-                speed_ceiling = min(speed_ceiling, calibration.rate_at_distance(departure_mm))
+                if calibration is not None:
+                    departure_mm = max(0, state["count"] - initial["count"]) / COUNTS_PER_MM
+                    speed_ceiling = min(speed_ceiling, calibration.rate_at_distance(departure_mm))
                 slow = False
                 if finishing and dock is not None and remaining <= dock_remaining:
                     runner.passage = dock
@@ -818,7 +823,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         slam.grid = slam.evidence.grid()
         preview.update_grid()
     slam.evidence.save(benchmark.map, laps, runner.pose, status)
-    if parked:
+    if parked and args.reference is None:
         slam.evidence.save(args.map, laps, runner.pose, status)
     report = benchmark.finish(status, parked=parked, laps=len(laps.times), reason=reason,
                               stops={"planned": laps.recoveries, "protection": int(status == "blocked")})
@@ -860,9 +865,11 @@ def replay(path: Path, output: Path | None = None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--map", type=Path, default=DEFAULT_MAP)
-    parser.add_argument("--direction", choices=("ccw", "cw"), default="ccw")
-    parser.add_argument("--laps", type=int, default=3)
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--map", type=Path, default=DEFAULT_MAP)
+    source.add_argument("--reference", type=Path, metavar="RUN", help="Repeat a run from its archived input map and lap line")
+    parser.add_argument("--direction", choices=("ccw", "cw"))
+    parser.add_argument("--laps", type=int)
     parser.add_argument("--seconds", type=float, default=300)
     parser.add_argument("--speed", type=int, default=FORWARD_RATE, metavar="CNT/S",
                         help="Encoder target for a fixed-speed run (up to 1000)")
@@ -877,12 +884,31 @@ def main() -> int:
     args = parser.parse_args()
     if args.replay is not None:
         return replay(args.replay, args.output)
-    if args.laps < 1 or not math.isfinite(args.seconds) or args.seconds <= 0:
+    reference = {}
+    if args.reference is not None:
+        if args.return_to_start:
+            parser.error("--reference is for lap benchmarks")
+        reference = run_summary(args.reference)
+        if not reference.get("map_sha256"):
+            raise TrialBlocked("The reference run has no archived input map")
+        args.map = args.reference / "input-map.npz"
+        if args.line is None:
+            if reference.get("line_sha256"):
+                args.line = args.reference / "line.npz"
+                if sha256(args.line.read_bytes()).hexdigest() != reference["line_sha256"]:
+                    raise TrialBlocked("The archived lap line has changed")
+            archived_profile = args.reference / "speed-calibration.json"
+            if args.speed_calibration is None and archived_profile.is_file():
+                args.speed_calibration = archived_profile
+    args.direction = args.direction or reference.get("direction") or "ccw"
+    if args.laps is None:
+        args.laps = reference.get("target_laps") or 3
+    if args.direction not in ("ccw", "cw"):
+        parser.error("A run needs a valid course direction")
+    if type(args.laps) is not int or args.laps < 1 or not math.isfinite(args.seconds) or args.seconds <= 0:
         parser.error("A run needs a positive lap count and time limit")
     if not 0 < args.speed <= 1000:
         parser.error("A fixed encoder target must be between 1 and 1000 cnt/s")
-    if args.line is not None and args.benchmark != "rolling" and not args.return_to_start:
-        parser.error("--line requires --benchmark rolling")
     import fcntl
 
     with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:
@@ -894,6 +920,8 @@ def main() -> int:
         benchmark = CourseBenchmark(args.benchmark_directory, args.map, mode, execute=args.execute)
         record("benchmark", directory=str(benchmark.directory))
         try:
+            if reference and benchmark.metadata["map_sha256"] != reference["map_sha256"]:
+                raise TrialBlocked("The archived input map has changed")
             return return_to_start(args, benchmark) if args.return_to_start else drive_laps(args, benchmark)
         except (TrialBlocked, OSError, ValueError, KeyboardInterrupt) as error:
             benchmark.finish("interrupted" if isinstance(error, KeyboardInterrupt) else "blocked", reason=str(error))

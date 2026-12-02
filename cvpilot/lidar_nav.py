@@ -29,11 +29,8 @@ PREVIEW_MM = 180
 LOCAL_STEERS = (0, -.32, .32, -.65, .65, -1, 1)
 REJOIN_REVERSE_RATE = 650
 REJOIN_REVERSE_SWEEP_MM = 140
-REJOIN_REVERSE_CUTOFF_MM = 68
-REJOIN_REVERSE_COAST_MM = 33
-REJOIN_REVERSE_COMMAND_S = .60
+REJOIN_REVERSE_COMMAND_S = .50
 REJOIN_REVERSE_HISTORY_NS = 2_250_000_000
-REJOIN_REVERSE_STOPS_MM = range(60, 121, 10)
 
 
 class NoForwardArc(TrialBlocked):
@@ -172,7 +169,7 @@ class Preview:
         cells = np.where(grid.occupied, 1, np.where(grid.free, -1, 0)).ravel()
         boundaries = np.r_[0, np.flatnonzero(cells[1:] != cells[:-1]) + 1, len(cells)]
         self.grid = {"origin": grid.origin, "mm": CELL_MM, "width": grid.w, "height": grid.h,
-                     "runs": np.column_stack((np.diff(boundaries), cells[boundaries[:-1]])).ravel().tolist()}
+                     "runs": np.column_stack((cells[boundaries[:-1]], np.diff(boundaries))).ravel().tolist()}
 
     def publish(self, pose: Pose, state: dict, status: str, *, steer: float = 0,
                 travel: float = 0, radii=(), reason: str | None = None) -> None:
@@ -285,11 +282,10 @@ def relative_views(reference, rows, since, before):
             for stamp, p, cloud in rows if since <= stamp < before]
 
 
-def rejoin_steer(space, desired, travel, radii, stops=(0,), *, max_curvature=math.inf):
+def rejoin_steer(space, desired, travel, radii, *, max_curvature=math.inf):
     choices = sorted(dict.fromkeys((desired, *LOCAL_STEERS)), key=lambda steer: abs(steer - desired))
     return next((steer for steer in choices
-                 if curvature(steer, radii) <= max_curvature and
-                 all(space.clear(travel, steer, radii, start=Pose(-distance, 0, 0)) for distance in stops)), None)
+                 if curvature(steer, radii) <= max_curvature and space.clear(travel, steer, radii)), None)
 
 
 def plan_rejoin(points, recent, desired, travel, radii, *, max_curvature=math.inf):
@@ -298,9 +294,7 @@ def plan_rejoin(points, recent, desired, travel, radii, *, max_curvature=math.in
     if steer is not None:
         return steer, False
     if space.clear(-REJOIN_REVERSE_SWEEP_MM, 0, REVERSE_RADII):
-        steer = rejoin_steer(space, desired, travel, radii, REJOIN_REVERSE_STOPS_MM, max_curvature=max_curvature)
-        if steer is not None:
-            return steer, True
+        return desired, True
     return None
 
 
@@ -330,9 +324,11 @@ def recover_lane(runner, history, direction, travel, deadline, emit, *, max_curv
         return steer, points, state, valid
 
     origin = state["count"]
-    started = None
-    emit("reverse_plan", sweep_mm=REJOIN_REVERSE_SWEEP_MM, cutoff_mm=REJOIN_REVERSE_CUTOFF_MM,
-         exit_steer=steer, max_command_s=REJOIN_REVERSE_COMMAND_S)
+    started = time.monotonic()
+    expires = min(deadline, started + REJOIN_REVERSE_COMMAND_S)
+    since = round(expires * 1_000_000_000) - REJOIN_REVERSE_HISTORY_NS
+    commanded = False
+    emit("reverse_plan", sweep_mm=REJOIN_REVERSE_SWEEP_MM, max_command_s=REJOIN_REVERSE_COMMAND_S)
     try:
         while time.monotonic() < min(expires, valid):
             backed = (origin - state["count"]) / COUNTS_PER_MM
@@ -340,18 +336,14 @@ def recover_lane(runner, history, direction, travel, deadline, emit, *, max_curv
             if backed < -3 or not math.isfinite(measured) or measured > 50:
                 raise TrialBlocked("The encoder did not follow the recovery direction")
             remaining = REJOIN_REVERSE_SWEEP_MM - backed
-            braking = stopping_distance(max(REJOIN_REVERSE_RATE, abs(measured)), coast=REJOIN_REVERSE_COAST_MM)
-            if backed >= REJOIN_REVERSE_CUTOFF_MM or remaining < braking:
-                break
             recent = relative_views(runner.pose, history, since, recovery_stamp(runner))
-            if (runner.registration_error_mm > 25 or
+            if (remaining <= 0 or runner.registration_error_mm > 25 or
                     not LiveForwardSpace(points, recent, observed_only=True).clear(-remaining, 0, REVERSE_RADII)):
                 raise TrialBlocked("LiDAR could not verify the remaining reverse sweep")
             if time.monotonic() >= min(expires, valid):
                 break
-            if started is None:
-                started = time.monotonic()
             runner.drive(0, -REJOIN_REVERSE_RATE, min(expires, valid))
+            commanded = True
             result = runner.next_scan(expires, require_clear=False)
             if result is None:
                 break
@@ -359,7 +351,7 @@ def recover_lane(runner, history, direction, travel, deadline, emit, *, max_curv
     finally:
         zero_requested = time.monotonic()
         runner.halt()
-    if started is None:
+    if not commanded:
         raise TrialBlocked("The reverse plan expired before driving")
     while time.monotonic() < started + 1:
         state = runner.state()
@@ -374,8 +366,8 @@ def recover_lane(runner, history, direction, travel, deadline, emit, *, max_curv
     backed = (origin - state["count"]) / COUNTS_PER_MM
     emit("reverse_stopped", travel_mm=round(backed, 1), command_s=round(min(expires, zero_requested) - started, 3),
          stopped_s=round(stopped_at - started, 3))
-    if not REJOIN_REVERSE_STOPS_MM.start <= backed <= REJOIN_REVERSE_STOPS_MM[-1] or runner.registration_error_mm > 25:
-        raise TrialBlocked("The reverse stopped outside the verified rejoin range")
+    if not 0 <= backed <= REJOIN_REVERSE_SWEEP_MM or runner.registration_error_mm > 25:
+        raise TrialBlocked("The reverse stopped outside the verified sweep")
     stamp = recovery_stamp(runner)
     recent = relative_views(runner.pose, history, stamp - REJOIN_REVERSE_HISTORY_NS, stamp)
     steer = rejoin_steer(LiveForwardSpace(points, recent, observed_only=True), steer, travel, runner.radii,
@@ -480,6 +472,7 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         return 0
 
     preview = Preview(slam, laps, args.benchmark)
+    preview.benchmark["run_id"] = benchmark.directory.name
     status, reason = "blocked", "The lap time limit expired"
     runner.lock()
     previous_ns = runner.scan.get("scan_monotonic_ns") or time.monotonic_ns()
@@ -620,7 +613,9 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         slam.evidence.save(args.map, laps, runner.pose, status)
     report = benchmark.finish(status, parked=parked, laps=len(laps.times), reason=reason,
                               stops={"planned": laps.recoveries, "protection": int(status == "blocked")})
-    preview.benchmark.update(metrics=report["metrics"], recording_complete=report["recording_complete"])
+    preview.benchmark.update(metrics=report["metrics"], recording_complete=report["recording_complete"],
+                             lap_times_ms=laps.times, parked=parked,
+                             first_command_to_finish_confirmation_ms=report["first_command_to_finish_confirmation_ms"])
     preview.publish(runner.pose, state, status, reason=reason)
     record("result", status=status, parked=parked, laps=len(laps.times), reason=reason,
            recording_complete=report["recording_complete"])

@@ -232,12 +232,12 @@ class LidarNavigationTest(unittest.TestCase):
                     "measured_encoder_rate": -650 if moving else 0, "motor_pwm": -30 if moving else 0,
                     "motor_enable": int(moving)}
 
-        cases = ((None, 2), ("verify a recovery route", 0), ("remaining reverse sweep", 1), ("within one second", 2))
+        cases = ((None, 5), ("verify a recovery route", 0), ("remaining reverse sweep", 1), ("within one second", 5))
         for failure, expected_commands in cases:
             with self.subTest(failure=failure):
                 now = 10.0
                 runner = Mock(radii=TURN_RADII, registration_error_mm=8)
-                scans = iter((-35, -72))
+                scans = iter((-16, -32, -48, -64, -80))
 
                 def read(x, moving):
                     runner.pose = Pose(x, 0, 0)
@@ -257,13 +257,13 @@ class LidarNavigationTest(unittest.TestCase):
 
                 def next_scan(_deadline, **_options):
                     nonlocal now
-                    now += .1
+                    now = round(now + .1, 3)
                     points, chassis = read(next(scans), True)
                     return points, chassis, now + .18
 
                 def stopped():
                     nonlocal now
-                    now += .81 if failure == "within one second" else .15
+                    now += .51 if failure == "within one second" else .15
                     return state(-96)
 
                 runner.settle.side_effect = settle
@@ -278,7 +278,7 @@ class LidarNavigationTest(unittest.TestCase):
                         steer, _, chassis, expiry = recover_lane(runner, history, 1, 180, 15, emit)
                         self.assertEqual((steer, chassis["count"]), (0, -466))
                         self.assertAlmostEqual(expiry, now + .18)
-                        emit.assert_any_call("reverse_stopped", travel_mm=96.1, command_s=.2, stopped_s=.35)
+                        emit.assert_any_call("reverse_stopped", travel_mm=96.1, command_s=.5, stopped_s=.65)
                     else:
                         with self.assertRaisesRegex(TrialBlocked, failure):
                             recover_lane(runner, history, 1, 180, 15, emit)
@@ -286,7 +286,7 @@ class LidarNavigationTest(unittest.TestCase):
                 for command in runner.drive.call_args_list:
                     steer, rate, validity = command.args
                     self.assertEqual((steer, rate), (0, -650))
-                    self.assertLessEqual(validity, 10.6)
+                    self.assertLessEqual(validity, 10.5)
 
     def test_scan_can_recover_after_one_rejected_registration(self):
         runner = FieldRun.__new__(FieldRun)

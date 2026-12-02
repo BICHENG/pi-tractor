@@ -1,0 +1,99 @@
+from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from a733_chassis_ws import WebSocketServer
+
+
+FIXTURE = '''import json
+from pathlib import Path
+import sys
+import time
+
+assert sys.argv[1:] == ['--execute', '--benchmark', 'rolling']
+run = Path('runs/rolling-fixture')
+run.mkdir(parents=True)
+status = 'lap_completed'
+try:
+    print(json.dumps({'event': 'benchmark', 'directory': str(run.resolve())}), flush=True)
+    until = time.monotonic() + 4
+    while not Path('finish').exists() and time.monotonic() < until:
+        time.sleep(.01)
+except KeyboardInterrupt:
+    status = 'interrupted'
+result = {'event': 'result', 'status': status, 'parked': True,
+          'laps': 3 if status == 'lap_completed' else 0, 'recording_complete': True}
+(run / 'summary.json').write_text(json.dumps(result), encoding='utf-8')
+print(json.dumps(result), flush=True)
+sys.exit(0 if status == 'lap_completed' else 1)
+'''
+
+
+class LidarLapEntryTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        script = self.root / "cvpilot/lidar_nav.py"
+        script.parent.mkdir()
+        script.write_text(FIXTURE, encoding="utf-8")
+        self.server = WebSocketServer("127.0.0.1", 0, Path("unused"), self.root / "webui", ROOT / "config/chassis.ini")
+
+    def request(self, method="GET", origin="http://board"):
+        client, server = socket.socketpair()
+        with client, server, ThreadPoolExecutor(max_workers=1) as pool:
+            client.settimeout(2)
+            server.settimeout(2)
+            served = pool.submit(self.server._handle, server)
+            http = HTTPConnection("board")
+            http.sock = client
+            http.request(method, "/lidar/run", headers={"Origin": origin})
+            response = http.getresponse()
+            body = response.read()
+            served.result(timeout=2)
+            return response.status, json.loads(body) if response.status == 200 else None
+
+    def wait_for(self, key, value):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            _, state = self.request()
+            if state.get(key) == value:
+                return state
+            time.sleep(.01)
+        self.fail(f"Expected {key}={value}, got {state}")
+
+    def test_same_origin_start_is_idempotent_and_reports_the_archived_finish(self):
+        self.assertEqual(self.request("POST", "https://other.example"), (403, None))
+        self.assertEqual(self.request()[1]["status"], "idle")
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            self.assertEqual([result[1]["status"] for result in callers.map(self.request, ["POST", "POST"])],
+                             ["active", "active"])
+        self.wait_for("run_id", "rolling-fixture")
+        (self.root / "finish").touch()
+        finished = self.wait_for("status", "lap_completed")
+        self.assertEqual((finished["laps"], finished["parked"], finished["recording_complete"]), (3, True, True))
+        saved = json.loads((self.root / "runs/rolling-fixture/summary.json").read_text(encoding="utf-8"))
+        self.assertEqual((saved["status"], saved["laps"]), ("lap_completed", 3))
+
+    @unittest.skipUnless(os.name == "posix", "The board uses POSIX signals")
+    def test_stop_signals_the_running_child_and_waits_for_its_result(self):
+        self.request("POST")
+        self.wait_for("run_id", "rolling-fixture")
+        self.assertIn(self.request("DELETE")[1]["status"], ("stopping", "interrupted"))
+        self.request("DELETE")
+        stopped = self.wait_for("status", "interrupted")
+        self.assertEqual((stopped["parked"], stopped["returncode"]), (True, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

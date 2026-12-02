@@ -298,8 +298,12 @@ pre{white-space:pre-wrap;background:#111827;color:#e5e7eb;padding:10px;max-heigh
   <div id="lidarMapView">
     <div class="row lidar-map-header">
       <div class="row"><h2>LiDAR 场地地图</h2><span id="lidarMapStatus" class="pill" role="status">等待地图</span></div>
-      <span id="lidarMapProgress" class="lidar-stat"></span>
+      <div class="row">
+        <span id="lidarMapProgress" class="lidar-stat"></span>
+        <button id="lidarLapAction" type="button" class="selected" disabled>开始三圈</button>
+      </div>
     </div>
+    <p id="lidarLapMessage" class="lidar-stat" role="status">以直道中段靠边为起终点</p>
     <div class="lidar-map-layout">
       <div>
         <canvas id="lidarMapPlot" role="img" aria-label="场地自由区、障碍、规划路线和实车轨迹，坐标单位为米"></canvas>
@@ -437,6 +441,7 @@ let driveTarget = 500, controlMode = "rate", controlState = "off", lastPayload =
 let activeDebugPanel = "diagnostics", configEntries = [];
 let lidarScan = null, lidarCourse = null, lidarForwardDeg = null, lidarSocket = null, lidarTimer = 0, lidarStaleTimer = 0, lidarDraw = 0;
 let lidarView = "map", lidarMap = null, lidarMapRaster = null, lidarMapTimer = 0, lidarMapRequest = null;
+let lidarLapState = null, lidarLapCommand = null, lidarLapVersion = 0, lidarLapError = "";
 let activeTestStop = null;
 const manualPriority = 100, testPriority = 200;
 const deadbandRateThreshold = 50;
@@ -1065,15 +1070,19 @@ function showLidarView(view){
 }
 function rasterLidarMap(grid){
   const {width, height, runs} = grid;
-  if(!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > 1000000) return null;
+  if(!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width * height > 1000000 ||
+      !Array.isArray(runs) || runs.length % 2) return null;
   const raster = document.createElement("canvas");
   raster.width = width;
   raster.height = height;
   const ctx = raster.getContext("2d"), pixels = ctx.createImageData(width, height);
   const colors = {"-1":[220,235,234,255], "1":[38,56,76,255]};
+  const countFirst = runs.some((value,index) => index%2 ? value <= 0 : value > 1);
   let offset = 0;
   for(let i=0; i<runs.length; i+=2){
-    const color = colors[runs[i]], end = offset + runs[i+1];
+    const state = runs[i+(countFirst?1:0)], count = runs[i+(countFirst?0:1)];
+    if(![-1,0,1].includes(state)) return null;
+    const color = colors[state], end = offset + count;
     if(!Number.isInteger(end) || end <= offset || end > width * height) return null;
     if(color){
       for(; offset<end; offset++){
@@ -1175,11 +1184,61 @@ function drawLidarMap(){
 }
 function setLidarMapStatus(state){
   const labels = {waiting:"等待地图", planning:"规划中", running:"运行中", parked:"已停车", blocked:"受阻停车",
-    lap_completed:"已闭合一圈", stale:"地图暂停更新", offline:"地图连接中断"};
+    preparing:"准备起跑", stopping:"正在停车", interrupted:"运行已中止", failed:"运行未完成",
+    lap_completed:"已完成绕圈", stale:"地图暂停更新", offline:"地图连接中断"};
   const status = $("lidarMapStatus");
   if(status.dataset.state !== state){
     status.dataset.state = state;
     status.textContent = labels[state] || labels.waiting;
+  }
+}
+function updateLidarLapAction(){
+  const active = lidarLapState?.status === "active", stopping = lidarLapState?.status === "stopping";
+  const button = $("lidarLapAction");
+  button.textContent = stopping ? "停车中" : active ? "停车" : "开始三圈";
+  button.className = active || stopping ? "stop" : "selected";
+  button.disabled = Boolean(lidarLapCommand || stopping || (!active && !lidarLapState?.available));
+  const reasons = {
+    "The chassis must start stationary":"车辆需要停稳才能起跑",
+    "Another operator holds the chassis lease":"底盘控制权正在被占用",
+    "Another LiDAR run holds the navigation lock":"板端已有一次绕圈",
+    "Could not acquire ten complete LiDAR sweeps":"没有收到足够的前向雷达扫圈",
+    "Could not launch LiDAR navigation":"板端无法启动绕圈程序",
+    "LiDAR navigation exited before reporting a result":"绕圈程序提前退出，详情见底盘日志",
+    "Stopped by the local operator":"已请求停车",
+  };
+  const reason = lidarLapState?.reason;
+  const detail = lidarLapError || (lidarLapState?.available === false ? "板端暂未提供页面起跑" :
+    reason ? reasons[reason] || reason :
+    lidarLapState?.status === "lap_completed" && lidarLapState.recording_complete === false ? "本次评测记录不完整" : "");
+  $("lidarLapMessage").hidden = !detail && (active || stopping);
+  text("lidarLapMessage", detail || "以直道中段靠边为起终点");
+}
+async function commandLidarLap(method, quiet=false){
+  if(lidarLapCommand){
+    if(method === "POST") return;
+    await lidarLapCommand;
+  }
+  lidarLapVersion++;
+  lidarLapError = "";
+  const command = (async () => {
+    if(method === "POST"){
+      if(controlState === "auto") sendCv({pilot_mode:"semi", manual_target_cnt_s:0});
+      await setControlState("off");
+    }
+    const response = await fetch("/lidar/run", {method, signal:AbortSignal.timeout(2500)});
+    if(!response.ok) throw new Error(`HTTP ${response.status}`);
+    lidarLapState = await response.json();
+  })().catch(() => {
+    if(!quiet) lidarLapError = method === "POST" ? "启动请求失败，请重试" : "停车未确认，可按页面顶部急停";
+  });
+  lidarLapCommand = command;
+  updateLidarLapAction();
+  await command;
+  if(lidarLapCommand === command){
+    lidarLapCommand = null;
+    lidarLapVersion++;
+    updateLidarLapAction();
   }
 }
 function lidarDuration(ms){
@@ -1192,9 +1251,13 @@ function updateLidarRun(){
   const run = lidarMap?.run;
   $("lidarRun").hidden = !run;
   if(!run) return;
-  text("lidarRunElapsed", lidarDuration(run.elapsed_ms));
   const bench = run.benchmark;
-  text("lidarRunLap", lidarDuration(run.lap_ms ?? bench?.first_command_to_finish_confirmation_ms));
+  text("lidarRunElapsed", lidarDuration(bench?.first_command_to_finish_confirmation_ms ?? run.elapsed_ms));
+  const times = bench?.lap_times_ms;
+  const multiple = times?.length > 1;
+  text("lidarRunLapLabel", multiple ? "各圈用时（秒）" : "整圈用时");
+  text("lidarRunLap", multiple ? times.map(ms => (ms/1000).toFixed(1)).join(" · ") :
+    lidarDuration(times?.[0] ?? run.lap_ms ?? bench?.first_command_to_finish_confirmation_ms));
   text("lidarRunPlannedStops", run.stops?.planned ?? "—");
   text("lidarRunProtectionStops", run.stops?.protection ?? "—");
   $("lidarBenchmark").hidden = !bench;
@@ -1308,25 +1371,39 @@ async function pollLidarMap(){
   const request = new AbortController();
   lidarMapRequest = request;
   const timeout = setTimeout(() => request.abort(), 2200);
+  const lapVersion = lidarLapVersion;
   let next = 1200;
   try{
-    const response = await fetch("/lidar/map", {signal:request.signal, cache:"no-store"});
+    const options = {signal:request.signal, cache:"no-store"};
+    const [response, runResponse] = await Promise.all([fetch("/lidar/map", options), fetch("/lidar/run", options)]);
     if(!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    const lap = runResponse.ok ? await runResponse.json() : {status:"unavailable", available:false};
     if(!lidarViewVisible("map")) return;
-    if(data.updated_ms !== lidarMap?.updated_ms){
-      lidarMap = data.grid ? data : null;
+    if(lapVersion === lidarLapVersion && !lidarLapCommand){
+      if(lidarLapState?.status !== lap.status) lidarLapError = "";
+      lidarLapState = lap;
+      updateLidarLapAction();
+    }
+    const status = lidarLapState?.status;
+    const hasLap = status && status !== "idle" && status !== "unavailable";
+    const current = hasLap ? Boolean(lidarLapState.run_id && lidarLapState.run_id === data.run?.benchmark?.run_id) : true;
+    const shown = current && data.grid ? data : null;
+    if(shown?.updated_ms !== lidarMap?.updated_ms || shown?.run?.benchmark?.run_id !== lidarMap?.run?.benchmark?.run_id){
+      lidarMap = shown;
       lidarMapRaster = lidarMap ? rasterLidarMap(data.grid) : null;
       text("lidarMapProgress", lidarMapRaster ? (data.target_laps
-        ? data.laps + " / " + data.target_laps + " 圈"
+        ? data.laps + " / " + data.target_laps + " 圈" + (data.run?.benchmark?.parked ? " · 已停稳" : "")
         : (data.laps ?? 0) + " 圈") : "");
       updateLidarRun();
       drawLidarMap();
       drawLidarSpeed();
     }
-    if(data.status === "running" || data.status === "planning") next = 330;
+    if(status === "active" || status === "stopping" || data.status === "running" || data.status === "planning") next = 330;
     const maxAge = data.status === "planning" ? 30000 : 5000;
-    setLidarMapStatus(next === 330 && Date.now()-data.updated_ms > maxAge ? "stale" : data.status);
+    const mapStatus = next === 330 && Date.now()-data.updated_ms > maxAge ? "stale" : data.status;
+    setLidarMapStatus(status === "stopping" ? "stopping" : status === "active" && !current ? "preparing" :
+      status === "interrupted" ? "interrupted" : status === "blocked" ? (lidarLapState.parked ? "blocked" : "failed") : mapStatus);
   }catch(error){
     if(lidarViewVisible("map")) setLidarMapStatus("offline");
   }finally{
@@ -1552,6 +1629,7 @@ async function sendNeutral(){
   setTimeout(()=>send({}, data => { state = data; render(data); lastPayload = {}; }),120);
 }
 async function stopNow(){
+  void commandLidarLap("DELETE", true);
   scanSerial++;
   scanActive = false;
   toggleScan(false);
@@ -1833,6 +1911,7 @@ $("steeringCenterUs").addEventListener("input", () => text("steeringCenterStatus
 $("previewSteeringCenter").addEventListener("click", previewSteeringCenter);
 $("lidarRange").addEventListener("change", drawLidar);
 $("lidarMapTab").addEventListener("click", () => showLidarView("map"));
+$("lidarLapAction").addEventListener("click", () => commandLidarLap(lidarLapState?.status === "active" ? "DELETE" : "POST"));
 $("lidarScanTab").addEventListener("click", () => showLidarView("scan"));
 $("steeringCenterForm").addEventListener("submit", event => {
   event.preventDefault();

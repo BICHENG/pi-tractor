@@ -12,6 +12,7 @@ import signal
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -699,6 +700,78 @@ class LidarPreview:
                 self.changed.notify_all()
 
 
+class LidarLapRun:
+    def __init__(self, program: Path) -> None:
+        self.program = program.resolve()
+        self.lock = threading.Lock()
+        self.process: subprocess.Popen[str] | None = None
+        self.info: dict[str, Any] = {"status": "idle"}
+
+    def _view(self) -> dict[str, Any]:
+        return {**self.info, "available": self.program.is_file()}
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            return self._view()
+
+    def start(self) -> dict[str, Any]:
+        with self.lock:
+            if self.process is not None:
+                return self._view()
+            if not self.program.is_file():
+                return {"status": "unavailable", "available": False}
+            app = self.program.parent.parent
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", str(self.program), "--execute", "--benchmark", "rolling"],
+                    cwd=app, env={**os.environ, "PYTHONPATH": str(app)},
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+                )
+            except OSError:
+                self.info = {"status": "blocked", "reason": "Could not launch LiDAR navigation"}
+                return self._view()
+            self.process = process
+            self.info = {"status": "active"}
+            threading.Thread(target=self._collect, args=(process,), daemon=True).start()
+            return self._view()
+
+    def stop(self) -> dict[str, Any]:
+        with self.lock:
+            if self.process is not None and self.info["status"] == "active" and self.process.poll() is None:
+                self.info["status"] = "stopping"
+                try:
+                    self.process.send_signal(signal.SIGINT)
+                except ProcessLookupError:
+                    pass
+            return self._view()
+
+    def _collect(self, process: subprocess.Popen[str]) -> None:
+        result = {}
+        assert process.stdout is not None
+        with process.stdout as output:
+            for line in output:
+                print(line, end="", flush=True)
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if row.get("event") == "benchmark" and isinstance(row.get("directory"), str):
+                    with self.lock:
+                        self.info["run_id"] = Path(row["directory"]).name
+                elif row.get("event") in ("result", "blocked"):
+                    result = {key: row[key] for key in ("status", "parked", "laps", "reason", "recording_complete")
+                              if key in row}
+        returncode = process.wait()
+        with self.lock:
+            status = "interrupted" if self.info["status"] == "stopping" else "blocked"
+            if status == "blocked" and not result:
+                result["reason"] = "LiDAR navigation exited before reporting a result"
+            self.info.update({"status": status, **result, "returncode": returncode})
+            self.process = None
+
+
 class WebSocketServer:
     def __init__(
         self,
@@ -715,6 +788,7 @@ class WebSocketServer:
         self.static_dir = static_dir
         self.config_path = config_path
         self.lidar = LidarPreview(lidar_device, lidar_forward_angle(config_path))
+        self.lidar_lap = LidarLapRun(static_dir.resolve().parent / "cvpilot/lidar_nav.py")
         self.config_lock = threading.Lock()
         self.control_lock = threading.RLock()
         self.control_stacks: dict[int, list[str]] = {}
@@ -856,6 +930,21 @@ class WebSocketServer:
         return opcode, bytes(value ^ mask_and_data[index % 4] for index, value in enumerate(mask_and_data[4:]))
 
     def _serve_http(self, conn: socket.socket, method: str, target: str, headers: dict[str, str]) -> None:
+        if target == "/lidar/run":
+            if method in ("POST", "DELETE"):
+                host = headers.get("host")
+                if not host or headers.get("origin") not in (f"http://{host}", f"https://{host}"):
+                    conn.sendall(http_response(403, b"origin not allowed\n", method=method))
+                    return
+                run = self.lidar_lap.start() if method == "POST" else self.lidar_lap.stop()
+            elif method in ("GET", "HEAD"):
+                run = self.lidar_lap.status()
+            else:
+                conn.sendall(http_response(405, b"method not allowed\n", method=method))
+                return
+            data = json.dumps(run, separators=(",", ":")).encode()
+            conn.sendall(http_response(200, data, "application/json; charset=utf-8", method=method))
+            return
         if target == "/discover":
             cors = (f"Access-Control-Allow-Origin: {DISCOVERY_ORIGIN}\r\n"
                     "Vary: Origin\r\n") if headers.get("origin") == DISCOVERY_ORIGIN else ""
@@ -1330,6 +1419,7 @@ def main() -> None:
     try:
         server.serve_forever()
     finally:
+        server.lidar_lap.stop()
         server.lidar.close()
 
 

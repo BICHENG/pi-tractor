@@ -49,6 +49,38 @@ def live_arc_clear(points: np.ndarray, length: float, steer: float, radii, *, ma
     return True
 
 
+def rear_clearance_exit(points: np.ndarray, length: float, steer: float, radii, margin: float) -> bool:
+    """Leave a rear-side return behind without approaching it or entering the physical footprint."""
+    if length <= 0 or abs(steer) > .18:
+        return False
+    start = Pose(-AXLE_TO_LIDAR, 0, 0)
+    rear, front, side = BODY_MM
+    x, y = points.T
+    gap = np.abs(y) - side
+    alongside = ((rear - AXLE_TO_LIDAR <= x) & (x <= -AXLE_TO_LIDAR - 25)
+                 & (gap >= 3) & (gap <= margin))
+    if not alongside.any():
+        return False
+    nearby = points[alongside]
+    other_points = points[~alongside]
+    starting_gaps = gap[alongside]
+    for angle in (steer, steer - .04, steer + .04):
+        if not live_arc_clear(other_points, length, angle, radii, margin=margin):
+            return False
+        limit = starting_gaps - (.01 if angle == steer else 1.01)
+        for sample in np.linspace(0, length, max(7, math.ceil(length / ARC_SAMPLE_MM) + 1)):
+            pose = move(start, sample, angle, radii)
+            a, b = math.cos(pose.yaw), math.sin(pose.yaw)
+            along, across = ((nearby - (pose.x, pose.y)) @ ((a, -b), (b, a))).T
+            separation = np.maximum.reduce((rear - along, along - front, np.abs(across) - side))
+            # Allow up to 1 mm of modeled steering variation while keeping the point outside the body.
+            if (separation < limit).any():
+                return False
+        if (separation <= margin).any():
+            return False
+    return True
+
+
 def live_corridor_clear(points, pose, ahead, margin):
     x, y, heading = pose.lidar()
     a, b = math.cos(heading), math.sin(heading)
@@ -251,10 +283,12 @@ class FieldRun:
             raise TrialBlocked("Drive deadline expired or the control lease was revoked")
         self.previous_steer = steer
 
-    def feasible(self, points, travel, steer, *, margin: float = 0) -> bool:
+    def feasible(self, points, travel, steer, *, margin: float = 0, departing_rear: bool = False) -> bool:
         radii = REVERSE_RADII if travel < 0 else self.radii
         return (self.grid.arc_clear(self.pose, travel, steer, self.passage, radii)
-                and live_arc_clear(points, travel, steer, radii, margin=margin))
+                and (live_arc_clear(points, travel, steer, radii, margin=margin)
+                     or (departing_rear and steer == self.previous_steer
+                         and rear_clearance_exit(points, travel, steer, radii, margin))))
 
     def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S, margin: float = 0,
                 before_drive=None) -> float:
@@ -403,12 +437,14 @@ class FieldRun:
                     radius = self.radii[0] if across > 0 else self.radii[1]
                     pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
                     travel = min(lookahead, math.hypot(dx, dy))
-                    candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
+                    candidates = (scheduled,) if fixed_steering else (
+                        pursuit, scheduled, self.previous_steer, -1, -.65, -.32, 0, .32, .65, 1)
                     for sweep in dict.fromkeys((max(braking, travel), braking)):
-                        for candidate in candidates:
+                        for candidate in dict.fromkeys(candidates):
                             if curvature(candidate, self.radii) > curve_limit:
                                 continue
-                            if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM):
+                            if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM,
+                                                 departing_rear=request <= 1000 and abs(measured) <= 1000):
                                 continue
                             expected = move(self.pose, min(travel, sweep), candidate, self.radii)
                             alignment = 75 * yaw_delta(expected.yaw, aim.yaw)

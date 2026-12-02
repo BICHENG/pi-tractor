@@ -22,7 +22,7 @@ if HAS_VISION_LIBRARIES:
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from lidar_nav import CourseContinuation, CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
-    from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun
+    from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, live_arc_clear, rear_clearance_exit
 
 
 class StraightGoals:
@@ -89,6 +89,23 @@ class LidarNavigationTest(unittest.TestCase):
         points = scan_points({"points": [(32490, 170), (32490, 150)], "course": {"forward_deg": 90.9}})
         self.assertEqual([round(distance) for distance in np.linalg.norm(points, axis=1)], [170])
 
+    def test_forward_can_leave_a_rear_return_without_releasing_the_other_clearance_checks(self):
+        rear = np.array([[-152., -137.]])
+        self.assertFalse(live_arc_clear(rear, 63, 0, TURN_RADII, margin=8))
+        self.assertTrue(rear_clearance_exit(rear, 63, 0, TURN_RADII, 8))
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+        runner.passage = Waypoint(63, 0, 0)
+        runner.previous_steer = -1
+        self.assertFalse(runner.feasible(rear, 63, 0, margin=8, departing_rear=True))
+        runner.previous_steer = 0
+        self.assertTrue(runner.feasible(rear, 63, 0, margin=8, departing_rear=True))
+        for points, travel, steer in ((rear, 32, 0), (rear, -63, 0), (rear, 63, -.65),
+                                      (np.array([[-152., -129.]]), 63, 0),
+                                      (np.vstack((rear, (155., 0.))), 63, 0)):
+            with self.subTest(points=points, travel=travel, steer=steer):
+                self.assertFalse(rear_clearance_exit(points, travel, steer, TURN_RADII, 8))
+
     def test_forward_stop_centers_steering_after_the_encoder_stops(self):
         runner = FieldRun.__new__(FieldRun)
         runner.claimed, runner.control = True, Mock()
@@ -140,9 +157,10 @@ class LidarNavigationTest(unittest.TestCase):
                 runner = FieldRun.__new__(FieldRun)
                 runner.pose = Pose(0, 0, 0)
                 runner.radii = TURN_RADII
+                runner.previous_steer = 0
                 runner.passage = Waypoint(end.x, end.y, end.yaw, radius=1)
                 runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, 1))
-                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep <= 55)
+                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin, departing_rear: sweep <= 55)
                 runner.drive = Mock(side_effect=lambda *args: setattr(runner, "pose", end))
                 runner.halt = Mock()
 
@@ -161,6 +179,7 @@ class LidarNavigationTest(unittest.TestCase):
         scan = np.empty((0, 2))
         runner = FieldRun.__new__(FieldRun)
         runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+        runner.previous_steer = 0
         until = time.monotonic() + 5
         window = plan_course_window(self.grid, self.pose, route.gates, 0, TURN_RADII, scan, until, gate_count=3)
         runner.passage = window.target
@@ -198,6 +217,7 @@ class LidarNavigationTest(unittest.TestCase):
             with self.subTest(condition=condition), patch("mapped_course.record"), patch("lidar_nav.record"):
                 runner = FieldRun.__new__(FieldRun)
                 runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+                runner.previous_steer = 0
                 until = time.monotonic() + 5
                 window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, scan, until, gate_count=1)
                 runner.passage = window.target

@@ -18,6 +18,9 @@ from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
 
 COUNTS_PER_MM = 4.85
 FORWARD_RATE = 530
+FORWARD_STOP_MM = 48
+FORWARD_LOOKAHEAD_MM = 55
+LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
 REVERSE_COMMAND_S = 0.65
 REVERSE_DISTANCE_MM = 135
@@ -67,13 +70,14 @@ def verify_reverse_exit(grid: Map, start: Pose, passage: Goal, primitive, radii,
             choose_path(grid, stopped, passage, 0, (radii[0] + 15, radii[1] + 20))
 
 
-def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points, brake_mm: int) -> None:
+def check_reverse_sweep(grid: Map, start: Pose, target: Goal, primitive, points, brake_mm: int,
+                        *, margin: float = 0) -> None:
     for scale in (.86, 1.0, 1.23):
         radii = tuple(radius * scale for radius in REVERSE_RADII)
         travel = primitive.travel - brake_mm
         if not grid.arc_clear(start, travel, primitive.steer, target, radii):
             raise TrialBlocked("Full reverse sweep is blocked on the map")
-        if not live_arc_clear(points, travel, primitive.steer, radii):
+        if not live_arc_clear(points, travel, primitive.steer, radii, margin=margin):
             raise TrialBlocked("Live LiDAR blocks the reverse sweep")
 
 
@@ -109,7 +113,8 @@ class FieldRun:
             "right_raw": servo.getfloat("steering_right_limit"), "reverse": servo.getboolean("steering_direction_revert"),
         }
 
-    def next_scan(self, deadline: float, *, require_clear: bool = True) -> tuple[np.ndarray, dict, float] | None:
+    def next_scan(self, deadline: float, *, require_clear: bool = True,
+                  parked_reference: tuple[Pose, int] | None = None) -> tuple[np.ndarray, dict, float] | None:
         while time.monotonic() < deadline:
             scan, valid_until = fetch_scan()
             if not scan or scan["sequence"] == self.seq:
@@ -123,7 +128,8 @@ class FieldRun:
             rate = float(state["measured_encoder_rate"]) / COUNTS_PER_MM
             delta = (state["count"] - self.count) / COUNTS_PER_MM
             radii = REVERSE_RADII if delta < 0 or rate < 0 else self.radii
-            guess = move(self.pose, delta, self.previous_steer, radii)
+            anchored = parked_reference is not None and state["count"] == parked_reference[1] and stationary(state)
+            guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
             points = scan_points(scan, rate, self.previous_steer, radii)
             match = self.registration.locate(points, guess)
             if match is None:
@@ -133,7 +139,7 @@ class FieldRun:
             self.pose, error = match
             self.count = state["count"]
             self.scan = scan
-            if self.on_pose is not None:
+            if self.on_pose is not None and not anchored:
                 self.on_pose(self.pose)
             return points, state, valid_until
         return None
@@ -164,15 +170,19 @@ class FieldRun:
     def settle(self, *, initial: bool = False, require_clear: bool = True) -> tuple[np.ndarray, dict]:
         start = time.monotonic()
         deadline = start + (4 if initial else 2)
+        reference = self.pose, self.count
         stable = []
         while time.monotonic() < deadline:
-            result = self.next_scan(deadline, require_clear=require_clear)
+            result = self.next_scan(deadline, require_clear=require_clear, parked_reference=reference)
             if result is None:
                 break
             points, state, _ = result
             if not stationary(state):
                 stable.clear()
                 continue
+            if state["count"] != reference[1]:
+                stable.clear()
+                reference = self.pose, state["count"]
             stable.append((self.pose, state["count"]))
             needed = 16 if initial else 5
             if len(stable) >= needed:
@@ -187,6 +197,8 @@ class FieldRun:
                     record("map_pose", x=round(self.pose.x), y=round(self.pose.y),
                            yaw=round(math.degrees(self.pose.yaw), 1), count=state["count"])
                     self.previous_steer = 0.0
+                    if self.on_pose is not None:
+                        self.on_pose(self.pose)
                     return points, state
                 stable.pop(0)
         raise TrialBlocked("The parked pose is unstable")
@@ -203,13 +215,13 @@ class FieldRun:
         return (self.grid.arc_clear(self.pose, travel, steer, self.passage, radii)
                 and live_arc_clear(points, travel, steer, radii, margin=margin))
 
-    def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S,
+    def reverse(self, primitive, *, brake_mm: int = 9, max_seconds: float = REVERSE_COMMAND_S, margin: float = 0,
                 before_drive=None) -> float:
         if primitive.travel >= 0 or abs(primitive.travel) > REVERSE_DISTANCE_MM:
             raise TrialBlocked("Reverse primitive exceeds its distance budget")
         points, state = self.settle()
         length = abs(primitive.travel)
-        check_reverse_sweep(self.grid, self.pose, self.passage, primitive, points, brake_mm)
+        check_reverse_sweep(self.grid, self.pose, self.passage, primitive, points, brake_mm, margin=margin)
         verify_reverse_exit(self.grid, self.pose, self.passage, primitive, self.radii, brake_mm=brake_mm)
         if before_drive is not None:
             before_drive()
@@ -233,7 +245,7 @@ class FieldRun:
                 longest = REVERSE_DISTANCE_MM if brake_mm > 9 else 78
                 stopping_room = max(10, brake_mm)
                 lookahead = min(longest, max(35, length + stopping_room - actual))
-                if not self.feasible(points, -lookahead, primitive.steer):
+                if not self.feasible(points, -lookahead, primitive.steer, margin=margin):
                     record("reverse_interrupted", reason="Live clearance changed")
                     break
                 self.drive(primitive.steer, -REVERSE_RATE, min(valid, expires))
@@ -250,7 +262,7 @@ class FieldRun:
                stopped=stationary(final))
         return elapsed
 
-    def follow(self, path, *, margin: float = 0) -> None:
+    def follow(self, path, *, fixed_steering: bool = False) -> None:
         samples = [self.pose]
         commands = [path[0].steer]
         for primitive in path:
@@ -285,11 +297,11 @@ class FieldRun:
                 radius = self.radii[0] if across > 0 else self.radii[1]
                 pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
                 scheduled = commands[min(index + 2, len(commands) - 1)]
-                travel = min(55, math.hypot(dx, dy))
+                travel = min(FORWARD_LOOKAHEAD_MM, math.hypot(dx, dy))
                 options = []
-                candidates = (scheduled,) if margin else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
+                candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
                 for candidate in candidates:
-                    if not self.feasible(points, max(48, travel), candidate, margin=margin):
+                    if not self.feasible(points, max(FORWARD_STOP_MM, travel), candidate, margin=LIVE_CLEARANCE_MM):
                         continue
                     expected = move(self.pose, travel, candidate, self.radii)
                     alignment = 75 * yaw_delta(expected.yaw, aim.yaw)

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from heapq import heappop, heappush
 from itertools import count
 import math
-from typing import Protocol
+from typing import Callable, Protocol
 
 import cv2
 import numpy as np
@@ -160,7 +160,9 @@ def assemble(views, origin: tuple[float, float], shape: tuple[int, int]) -> tupl
 
 def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
          step_mm: int = 80, radii=TURN_RADII, reverse_radii=REVERSE_RADII,
-         max_nodes: int = 16000, heuristic_weight: float = 1.18) -> tuple[list[Primitive], int]:
+         max_nodes: int = 16000, heuristic_weight: float = 1.18,
+         first_step: Callable[[float, float], bool] | None = None,
+         clearance_cost: np.ndarray | None = None) -> tuple[list[Primitive], int]:
     """Search full swept routes. Only the first primitive may reverse."""
     if not grid.clear(start):
         return [], 0
@@ -197,12 +199,17 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
                 pose, parent, action, cost = nodes[parent]
             return path[::-1], expanded
         for length, steer in forward_steps + (reverse_steps if parent < 0 else []):
+            if parent < 0 and first_step is not None and not first_step(length, steer):
+                continue
             model = reverse_radii if length < 0 else radii
             child = move(pose, length, steer, model)
             if not grid.clear(child) or not passage.allows(child):
                 continue
             if grid.arc_clear(pose, length, steer, passage, model):
                 added = abs(length) * (1 + .15 * abs(steer)) + (45 if length < 0 else 0)
+                if clearance_cost is not None:
+                    x, y, _ = grid.index(child)
+                    added += abs(length) * clearance_cost[y, x]
                 push(child, node, (length, steer), cost + added, reversed_ or length < 0)
     return [], expanded
 

@@ -2,6 +2,7 @@ import importlib.util
 import math
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -14,7 +15,7 @@ if HAS_VISION_LIBRARIES:
     from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive
     from course_route import CourseRoute
     from course_trial import TrialBlocked
-    from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan
+    from lidar_nav import CourseEvidence, Waypoint, forward_sweep, get_plan, refresh_saved_clearance
     from mapped_course import FieldRun
 
 
@@ -116,6 +117,39 @@ class LidarNavigationTest(unittest.TestCase):
                         runner.follow(path)
                     runner.drive.assert_not_called()
                 runner.halt.assert_called_once()
+
+    def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):
+        angle = np.linspace(0, math.tau, 144, endpoint=False)
+        stale_hit = np.array([-48, 134])
+        clear = np.vstack((800 * np.column_stack((np.cos(angle), np.sin(angle))), stale_hit * 5))
+        blocked = np.vstack((clear, stale_hit))
+        parked = {"status": "ok", "count": 100, "motor_enable": 0, "motor_pwm": 0,
+                  "measured_encoder_rate": 0, "target_encoder_rate": 0}
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                evidence = CourseEvidence()
+                evidence.observe(self.pose, [clear, clear])
+                x, y = np.rint((stale_hit - evidence.origin) / CELL_MM).astype(int)
+                evidence.values[y, x] = 12
+                runner = FieldRun.__new__(FieldRun)
+                runner.pose, runner.radii = self.pose, TURN_RADII
+                runner.grid = evidence.grid()
+                self.assertFalse(runner.grid.clear(self.pose))
+                fresh = (clear, parked, 1)
+                runner.next_scan = Mock(return_value=fresh)
+
+                if interrupted:
+                    runner.next_scan.side_effect = [fresh] * 12 + [(blocked, parked, 1)]
+                    with self.assertRaisesRegex(TrialBlocked, "Live LiDAR blocks the parked footprint"):
+                        refresh_saved_clearance(runner, evidence, parked, time.monotonic()+5)
+                    self.assertEqual(evidence.values[y, x], 12)
+                    self.assertFalse(runner.grid.clear(self.pose))
+                else:
+                    _, _, grid = refresh_saved_clearance(runner, evidence, parked, time.monotonic()+5)
+                    self.assertLess(evidence.values[y, x], 0)
+                    self.assertTrue(grid.clear(self.pose))
+                    self.assertGreaterEqual(runner.next_scan.call_count, 24)
+                self.assertEqual(runner.pose, self.pose)
 
 
 if __name__ == "__main__":

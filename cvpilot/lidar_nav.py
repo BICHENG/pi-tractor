@@ -581,6 +581,40 @@ def update_parked_map(runner: FieldRun, evidence: CourseEvidence, lap: Lap, prev
     return np.vstack(observations), state, runner.grid
 
 
+def refresh_saved_clearance(runner: FieldRun, evidence: CourseEvidence, state: dict, deadline: float):
+    pose = runner.pose
+    parked = pose, state["count"]
+    candidate = CourseEvidence(evidence.values.copy(), evidence.origin)
+    try:
+        # Seven independent updates can move saturated occupied evidence below zero.
+        for _ in range(7):
+            observations = []
+            for _ in range(4):
+                result = runner.next_scan(min(deadline, time.monotonic() + .18), require_clear=False,
+                                          parked_reference=parked)
+                if result is None:
+                    raise TrialBlocked("LiDAR expired while confirming the parked clearance")
+                points, state, _ = result
+                match = runner.pose
+                if (not stationary(state) or state["count"] != parked[1]
+                        or math.hypot(match.x-pose.x, match.y-pose.y) > 15
+                        or abs(yaw_delta(match.yaw, pose.yaw)) > math.radians(2.5)):
+                    raise TrialBlocked("The vehicle did not stay parked while confirming clearance")
+                if not live_arc_clear(points, 0, 0, runner.radii, margin=LIVE_CLEARANCE_MM):
+                    raise TrialBlocked("Live LiDAR blocks the parked footprint")
+                observations.append(points)
+            candidate.observe(pose, observations)
+            grid = candidate.grid()
+            if grid.clear(pose):
+                registration = Registration(grid)
+                evidence.values = candidate.values
+                runner.grid, runner.registration = grid, registration
+                return np.vstack(observations), state, grid
+    finally:
+        runner.pose = pose
+    return None
+
+
 def run(args: argparse.Namespace) -> int:
     from a733_chassis_ws import daemon_request, reply_json
 
@@ -693,6 +727,12 @@ def run(args: argparse.Namespace) -> int:
                 preview.status = "planning"
                 preview.next_publish = 0.0
                 preview.publish(runner.pose)
+            if (route is not None and not grid.clear(runner.pose)
+                    and live_arc_clear(points, 0, 0, runner.radii, margin=LIVE_CLEARANCE_MM)):
+                if refreshed := refresh_saved_clearance(runner, evidence, state, end):
+                    points, state, grid = refreshed
+                    preview.update_grid(evidence)
+                    record("parked_map_refreshed", count=state["count"])
             reverse_time = min(REVERSE_COMMAND_S, REVERSE_LAP_SECONDS - lap.reverse_seconds - .03)
             recovering = False
             for attempt in range(3):

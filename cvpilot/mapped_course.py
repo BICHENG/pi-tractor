@@ -168,13 +168,36 @@ class FieldRun:
         if not self.claimed:
             raise TrialBlocked("Another operator holds the chassis lease")
 
-    def halt(self) -> None:
+    def halt(self, *, hold_steering: bool = False) -> None:
         if not self.claimed or self.control.sock is None:
             return
-        self.control.sock.sendall(self.ws_frame({"steering": 0, "target_encoder_rate": 0}))
-        reply = self.ws_recv(self.control.sock)
-        if not reply.get("control_owner") or reply.get("target_encoder_rate") != 0:
-            raise TrialBlocked("Chassis did not acknowledge zero output")
+        sock = self.control.sock
+
+        def stop_motor(steering):
+            sock.sendall(self.ws_frame({"steering": steering, "target_encoder_rate": 0}))
+            state = self.ws_recv(sock)
+            if not state.get("control_owner") or state.get("target_encoder_rate") != 0:
+                raise TrialBlocked("Chassis did not acknowledge zero output")
+            return state
+
+        if hold_steering and self.previous_steer:
+            steering = steering_request(self.previous_steer, **self.steering_limits)
+            deadline = time.monotonic() + 1.5
+            stopped_count, stopped_since = None, 0.0
+            while True:
+                state = stop_motor(steering)
+                now = time.monotonic()
+                if stationary(state):
+                    if state["count"] != stopped_count:
+                        stopped_count, stopped_since = state["count"], now
+                    elif now - stopped_since >= .1:
+                        break
+                else:
+                    stopped_count = None
+                if now >= deadline:
+                    raise TrialBlocked("Chassis did not come to a confirmed stop")
+                time.sleep(.04)
+        stop_motor(0)
 
     def release(self) -> None:
         try:
@@ -412,7 +435,7 @@ class FieldRun:
                            steering=round(steering, 2), target_cnt_s=request, measured_cnt_s=round(measured),
                            stop_mm=round(braking, 1))
         finally:
-            self.halt()
+            self.halt(hold_steering=True)
         raise TrialBlocked("The forward passage reached its time limit")
 
     def follow_in_steps(self) -> dict:

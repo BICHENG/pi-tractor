@@ -89,6 +89,23 @@ class LidarNavigationTest(unittest.TestCase):
         points = scan_points({"points": [(32490, 170), (32490, 150)], "course": {"forward_deg": 90.9}})
         self.assertEqual([round(distance) for distance in np.linalg.norm(points, axis=1)], [170])
 
+    def test_forward_stop_centers_steering_after_the_encoder_stops(self):
+        runner = FieldRun.__new__(FieldRun)
+        runner.claimed, runner.control = True, Mock()
+        runner.previous_steer = .4
+        runner.steering_limits = dict(gamma=1, left_raw=1, right_raw=1, reverse=False)
+        runner.ws_frame = lambda message: message
+        runner.ws_recv = Mock(side_effect=[
+            dict(status="ok", control_owner=True, target_encoder_rate=0, motor_enable=0, motor_pwm=0,
+                 count=count, measured_encoder_rate=rate)
+            for count, rate in ((100, 400), (120, 0), (121, 0), (121, 0), (121, 0))
+        ])
+        with patch("mapped_course.time.monotonic", side_effect=(0, 0, .04, .08, .20)), patch("mapped_course.time.sleep"):
+            runner.halt(hold_steering=True)
+        messages = [call.args[0] for call in runner.control.sock.sendall.call_args_list]
+        self.assertEqual([message["steering"] for message in messages], [.4, .4, .4, .4, 0])
+        self.assertEqual([message["target_encoder_rate"] for message in messages], [0, 0, 0, 0, 0])
+
     def test_clear_straight_can_use_far_goal(self):
         points = np.array([(800, 500)])
         far = Waypoint(580, 30, 0)
@@ -125,7 +142,7 @@ class LidarNavigationTest(unittest.TestCase):
                 runner.radii = TURN_RADII
                 runner.passage = Waypoint(end.x, end.y, end.yaw, radius=1)
                 runner.next_scan = Mock(return_value=(np.empty((0, 2)), {"measured_encoder_rate": rate}, 1))
-                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep == 48)
+                runner.feasible = Mock(side_effect=lambda points, sweep, steer, margin: sweep <= 55)
                 runner.drive = Mock(side_effect=lambda *args: setattr(runner, "pose", end))
                 runner.halt = Mock()
 

@@ -11,7 +11,7 @@ from course_trial import SCAN_DEADLINE_S
 
 COUNTS_PER_MM = 4.85
 FORWARD_STOP_MM = 48
-FORWARD_COAST_MM = 27  # Rounded up from the last moving sample to the measured stop.
+FORWARD_COAST_MM = 35  # Rounded up from the measured travel after a zero speed command.
 HIGH_RATE = 2000
 HIGH_CURVATURE = 1 / 2500
 MAX_STOP_SWEEP_MM = 3500

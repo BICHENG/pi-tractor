@@ -95,6 +95,57 @@ class EncoderCalibration:
                 "samples": self.samples}
 
 
+class CornerResponse:
+    def __init__(self):
+        self.previous = None
+        self.turn = None
+        self.steps = []
+        self.windows = []
+
+    def observe(self, row):
+        previous, self.previous = self.previous, row
+        steer = row.get("previous_steer") or 0
+        state = row.get("chassis", {})
+        rate = state.get("target_encoder_rate") or 0
+        measured = state.get("measured_encoder_rate")
+        count = state.get("count")
+        prior_count = previous.get("chassis", {}).get("count") if previous is not None else None
+        if (previous is None or rate <= 0 or abs(steer) < .65 or measured is None
+                or type(count) is not int or type(prior_count) is not int
+                or row["frame"]["sequence"] != previous["frame"]["sequence"] + 1
+                or any(sample.get("pose") is None or sample.get("registration_residual_mm") is None
+                       or sample["registration_residual_mm"] > 25 for sample in (previous, row))):
+            self.finish_window()
+            return
+        travel = (count - prior_count) / COUNTS_PER_MM
+        if not 0 < travel < 120:
+            self.finish_window()
+            return
+        from course_map import TURN_RADII, yaw_delta
+
+        direction = 1 if steer < 0 else -1
+        turn = rate, direction
+        if turn != self.turn:
+            self.finish_window()
+            self.turn = turn
+        expected = travel * abs(steer) / TURN_RADII[0 if direction > 0 else 1]
+        observed = direction * yaw_delta(row["pose"][2], previous["pose"][2])
+        self.steps.append((expected, observed, measured))
+
+    def finish_window(self):
+        expected = sum(step[0] for step in self.steps)
+        if len(self.steps) >= 3 and expected >= .22:
+            observed = sum(step[1] for step in self.steps)
+            rate, direction = self.turn
+            self.windows.append({"target_cnt_s": rate, "direction": "left" if direction > 0 else "right",
+                                 "observed_cnt_s": median(step[2] for step in self.steps),
+                                 "expected_turn_deg": round(math.degrees(expected), 2),
+                                 "lidar_turn_deg": round(math.degrees(observed), 2),
+                                 "turn_ratio": round(observed / expected, 3)})
+        self.steps.clear()
+        self.turn = None
+
+
 def evaluate(events):
     measure = {name: [] for name in ("scan_period_ms", "scan_age_at_read_ms", "registration_ms",
                                     "registration_residual_mm", "lateral_error_mm", "heading_error_deg",
@@ -107,11 +158,13 @@ def evaluate(events):
     rejected = 0
     lap_times = []
     encoder = EncoderCalibration()
+    corner = CornerResponse()
     for row in events:
         event = row["event"]
         if event == "scan":
             frame = row["frame"]
             encoder.observe(frame, row.get("chassis", {}), row.get("previous_steer"))
+            corner.observe(row)
             sequence, published = frame["sequence"], frame.get("scan_monotonic_ns")
             if last_scan is not None and sequence == last_scan[0] + 1:
                 measure["scan_period_ms"].append(elapsed_ms(last_scan[1], published))
@@ -158,9 +211,11 @@ def evaluate(events):
             lap_times.append(row["lap_ms"])
         elif event == "finish_confirmation" and finish_confirmation is None:
             finish_confirmation = row["monotonic_ns"]
+    corner.finish_window()
     return {"sampled_scans": len(scans), "rejected_registrations": rejected,
             "lap_times_ms": lap_times,
             "encoder_calibration": encoder.report(),
+            "corner_response": corner.windows,
             "first_command_to_finish_confirmation_ms": elapsed_ms(first_command, finish_confirmation),
             "metrics": {name: quantiles(values) for name, values in measure.items()}}
 

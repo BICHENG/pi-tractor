@@ -71,6 +71,23 @@ class CourseBenchmarkTest(unittest.TestCase):
             self.assertIsNone(report["first_command_to_finish_confirmation_ms"])
             self.assertEqual(report["metrics"]["sweep_to_steer_write_ms"]["samples"], 0)
 
+    @unittest.skipUnless(find_spec("cv2") is not None, "Turn geometry requires OpenCV")
+    def test_corner_response_compares_observed_yaw_with_steering_and_travel(self):
+        rows = []
+        for sequence in range(6):
+            stamp = sequence * 100_000_000
+            rows.append({"event": "scan", "frame": {"sequence": sequence, "scan_monotonic_ns": stamp},
+                         "chassis": {"count": 97 * sequence, "target_encoder_rate": 1500,
+                                     "measured_encoder_rate": 1490}, "previous_steer": -1,
+                         "pose": [0, 0, sequence * 10 / 345], "registration_residual_mm": 9,
+                         "observed_ns": stamp, "registration_started_ns": stamp,
+                         "registration_finished_ns": stamp + 1})
+        window, = evaluate(rows)["corner_response"]
+        self.assertEqual(window, {"expected_turn_deg": 16.61, "lidar_turn_deg": 8.3, "turn_ratio": .5,
+                                  "target_cnt_s": 1500, "direction": "left", "observed_cnt_s": 1490})
+        rows[2]["pose"] = None
+        self.assertEqual(evaluate(rows)["corner_response"], [])
+
     def test_comparison_requires_matching_field_conditions_and_finished_laps(self):
         baseline = {"run_id": "a", "source": "field", "recording_complete": True,
                     "map_sha256": "map", "chassis_sha256": "chassis", "direction": "ccw", "target_laps": 3,

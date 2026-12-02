@@ -120,25 +120,22 @@ python tools/qualify_runs.py <基线CSV> <候选CSV>
 
 正式验收前锁定相同的一批 100 个试验编号、方向和赛道条件，覆盖 CW、CCW、障碍和停车。每个编号按相同规则跑基线和候选，失败也记录。评分器要求候选至少 95 次无触碰合规完赛，障碍和停车项目要求停入指定区域。两组均达 95% 且候选成功率至少持平后，只比较双方均合规的配对试验。候选中位用时须在该配对集基线的 70% 以内。
 
-### LiDAR 绕圈评测
+### LiDAR 绕圈与回放
 
-在板端用已保存的路线启动。`rolling` 提前接续路线。选择 `segmented` 会以 530 cnt/s 逐段运行，每段结束后停车。省略 `--execute` 可只做驻车定位和路径预检。
-
-```bash
-python3 ~/cvpilot/lidar_nav.py --map <路线.npz> --benchmark rolling --execute
-```
-
-程序给每次运行单独建立 `/var/lib/pi-tractor/course/runs/` 下的目录，保存起始地图、更新后的地图、`trace.jsonl` 与 `summary.json`。取下整份目录后可重新计算指标。比较终点确认用时要求相同路线、地图和底盘配置，起跑位置差不超过 25 mm，航向差不超过 2.5°。计时从首条已接受的前进命令发出，到雷达定位确认车辆抵达终点区域。精确过线用时仍需通过终点线两侧的扫圈估算。
+在车载板上启动，默认以 530 cnt/s 连续跑 3 圈，第三圈回起点停车。运行记录与地图保存在 /var/lib/pi-tractor/course/，现场原始数据保留在车辆和私有归档。
 
 ```bash
-python3 cvpilot/course_benchmark.py <运行目录>
-python3 cvpilot/course_benchmark.py <基线目录> --compare <候选目录>
-python3 cvpilot/course_benchmark.py <运行目录> --tune-planner
+PYTHONPATH=/root python3 ~/cvpilot/lidar_nav.py --execute
 ```
 
-滚动模式使用板端已验证的速度标定文件，每次运行随附实际读取的 `speed-calibration.json`。未加载标定时使用 530 cnt/s，实际启用的档位写入报告。配准残差来自扫圈与地图的匹配，独立位姿误差需要外部参照。写入延迟从板端解码扫圈计起，分别统计舵机和电机的软件写入时刻。未获得对应反馈的指标留空。
+同一条链路实时使用车头前方 180° 的扫圈定位、更新地图并选择有制动净空的前进弧。省略 --execute 只验证定位和起步。有真车标定时可用 --benchmark rolling 评测调速。
 
-`--tune-planner` 用记录中的原始地图、扫圈和规划起点比较一次规划覆盖 1、2、3 个检查点的效果。候选需要保住每个用例原有的规划覆盖，并多通过至少一个检查点。单次回放用时仅供排查。后续试车独立验证候选。
+```bash
+python3 cvpilot/lidar_nav.py --replay <运行目录>/trace.jsonl --output replay-map.npz
+python3 cvpilot/course_benchmark.py <运行目录> --compare <候选目录>
+```
+
+回放从原始扫圈重新定位和建图。对比要求同一初始地图、底盘配置、起跑方向和圈数，并且两组均完成三圈及以上并在起点停稳。
 
 ## 二开从这里开始
 

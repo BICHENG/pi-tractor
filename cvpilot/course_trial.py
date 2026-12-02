@@ -153,7 +153,7 @@ class WallTrial:
         self.turn_degrees = 0.0
         self.phase = "approach"
 
-    def evaluate(self, scan: dict, count: int = 0) -> tuple[float, str | None]:
+    def steer(self, scan: dict) -> tuple[float, str | None]:
         course = scan.get("course")
         if course is None or course["front_mm"] is None:
             raise TrialBlocked("front coverage or LiDAR heading is missing")
@@ -162,7 +162,7 @@ class WallTrial:
         outer = course[self.outer]
         ahead = front_wall(course["segments"])
         if self.phase == "approach":
-            if outer is None:
+            if outer is None and (not self.corner or ahead is None or ahead > 620):
                 raise TrialBlocked(f"{self.outer} outer wall is missing")
             if ahead is not None and ahead <= (620 if self.corner else 525):
                 if not self.corner:
@@ -173,6 +173,8 @@ class WallTrial:
             if self.enclosing_frames >= 2:
                 self.phase = "turn"
                 self.heading = wall_heading(course["segments"])
+            elif outer is None:
+                raise TrialBlocked("The outer wall is missing before a confirmed turn")
         if self.phase == "turn":
             heading = wall_heading(course["segments"])
             change = (self.heading - heading + 45) % 90 - 45
@@ -189,9 +191,13 @@ class WallTrial:
             steer = -self.direction * (0.92 if self.turn_degrees < 66 else 0.63)
         else:
             steer = outer_lane(course, self.outer)
-        if not swept_path_clear(scan, steer):
-            raise TrialBlocked("a LiDAR return occupies the next vehicle footprint")
         return steer, None
+
+    def evaluate(self, scan: dict, count: int = 0) -> tuple[float, str | None]:
+        steer, completed = self.steer(scan)
+        if completed is None and not swept_path_clear(scan, steer):
+            raise TrialBlocked("a LiDAR return occupies the next vehicle footprint")
+        return steer, completed
 
 
 def stationary(state: dict) -> bool:

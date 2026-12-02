@@ -68,13 +68,6 @@ class Goal(Protocol):
     def distance(self, pose: Pose) -> float: ...
 
 
-class Checkpoint(Protocol):
-    @property
-    def pose(self) -> Pose: ...
-    def contains(self, position: Pose) -> bool: ...
-    def distance(self, position: Pose) -> float: ...
-
-
 @dataclass(frozen=True)
 class Passage:
     marker_x: float
@@ -145,22 +138,15 @@ class Map:
         x, y, angle = self.index(pose)
         return 0 <= x < self.w and 0 <= y < self.h and not self.blocked[angle, y, x]
 
-    def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Goal,
+    def arc_clear(self, pose: Pose, travel: float, steer: float, passage: Goal | None,
                   radii=TURN_RADII) -> bool:
-        return self.arc_progress(pose, travel, steer, passage, radii) is not None
-
-    def arc_progress(self, pose: Pose, travel: float, steer: float, passage: Goal, radii,
-                     checkpoints: tuple[Checkpoint, ...] = (), progress: int = 0) -> int | None:
-        total = len(checkpoints)
         a, b = math.cos(pose.yaw), math.sin(pose.yaw)
         for offset in arc_offsets(travel, steer, tuple(radii)):
             sample = Pose(pose.x + a*offset.x - b*offset.y, pose.y + b*offset.x + a*offset.y,
                           yaw_delta(pose.yaw + offset.yaw, 0))
-            if not self.clear(sample) or not passage.allows(sample):
-                return None
-            if progress < total and checkpoints[progress].contains(sample):
-                progress += 1
-        return progress
+            if not self.clear(sample) or (passage is not None and not passage.allows(sample)):
+                return False
+        return True
 
     def surface_points(self) -> np.ndarray:
         iy, ix = self.occupied.nonzero()
@@ -199,8 +185,7 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
          step_mm: int = 80, radii=TURN_RADII, reverse_radii=REVERSE_RADII,
          max_nodes: int = 16000, heuristic_weight: float = 1.18,
          first_step: Callable[[float, float], bool] | None = None,
-         clearance_cost: np.ndarray | None = None, deadline: float = math.inf,
-         checkpoints: tuple[Checkpoint, ...] = ()) -> tuple[list[Primitive], int]:
+         clearance_cost: np.ndarray | None = None, deadline: float = math.inf) -> tuple[list[Primitive], int]:
     """Search full swept routes. Only the first primitive may reverse."""
     if not grid.clear(start):
         return [], 0
@@ -210,40 +195,33 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
                      for steer in (0, -1, 1, -.65, .65, -.32, .32)]
     nodes, best, pending = [], {}, []
     sequence = count()
-    checkpoint_count = len(checkpoints)
-    remaining = [0.0] * checkpoint_count
-    for i in range(checkpoint_count - 2, -1, -1):
-        current, following = checkpoints[i].pose, checkpoints[i + 1].pose
-        remaining[i] = remaining[i + 1] + math.hypot(following.x - current.x, following.y - current.y)
+    def search_key(pose, reversed_):
+        return round(pose.x / 8), round(pose.y / 8), grid.index(pose)[2], reversed_
 
-    def search_key(pose, reversed_, progress):
-        return round(pose.x / 8), round(pose.y / 8), grid.index(pose)[2], reversed_, progress
-
-    def push(pose, parent, action, cost, reversed_, progress):
-        key = search_key(pose, reversed_, progress)
+    def push(pose, parent, action, cost, reversed_):
+        key = search_key(pose, reversed_)
         if best.get(key, math.inf) <= cost:
             return
         best[key] = cost
-        nodes.append((pose, parent, action, cost, reversed_, progress))
-        distance = (checkpoints[progress].distance(pose) + remaining[progress]
-                    if progress < checkpoint_count else passage.distance(pose))
+        nodes.append((pose, parent, action, cost, reversed_))
+        distance = passage.distance(pose)
         heappush(pending, (cost + heuristic_weight * distance, next(sequence), len(nodes)-1))
 
-    push(start, -1, None, 0.0, False, 0)
+    push(start, -1, None, 0.0, False)
     expanded = 0
     while pending and expanded < max_nodes and time.monotonic() < deadline:
         _, _, node = heappop(pending)
-        pose, parent, action, cost, reversed_, progress = nodes[node]
-        if cost > best[search_key(pose, reversed_, progress)]:
+        pose, parent, action, cost, reversed_ = nodes[node]
+        if cost > best[search_key(pose, reversed_)]:
             continue
         expanded += 1
-        if action is not None and progress == checkpoint_count and passage.reached(pose):
+        if action is not None and passage.reached(pose):
             if time.monotonic() >= deadline:
                 break
             path = []
             while action is not None:
                 path.append(Primitive(pose, *action))
-                pose, parent, action, _, _, _ = nodes[parent]
+                pose, parent, action, _, _ = nodes[parent]
             return path[::-1], expanded
         for length, steer in forward_steps + (reverse_steps if parent < 0 else []):
             if parent < 0 and first_step is not None and not first_step(length, steer):
@@ -252,14 +230,13 @@ def plan(grid: Map, start: Pose, passage: Goal, *, reverse_mm: int = 0,
             child = move(pose, length, steer, model)
             if not grid.clear(child) or not passage.allows(child):
                 continue
-            next_progress = grid.arc_progress(pose, length, steer, passage, model, checkpoints, progress)
-            if next_progress is None:
+            if not grid.arc_clear(pose, length, steer, passage, model):
                 continue
             added = abs(length) * (1 + .15 * abs(steer)) + (45 if length < 0 else 0)
             if clearance_cost is not None:
                 x, y, _ = grid.index(child)
                 added += abs(length) * float(clearance_cost[y, x])
-            push(child, node, (length, steer), cost + added, reversed_ or length < 0, next_progress)
+            push(child, node, (length, steer), cost + added, reversed_ or length < 0)
     return [], expanded
 
 

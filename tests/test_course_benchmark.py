@@ -5,7 +5,6 @@ import math
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,7 +13,7 @@ HAS_NUMPY = find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
 
-    from course_benchmark import CourseBenchmark, compare, evaluate, read_events, record_plan, tune_planner
+    from course_benchmark import CourseBenchmark, compare, evaluate, read_events
 
 
 @unittest.skipUnless(HAS_NUMPY, "LiDAR run records require NumPy")
@@ -72,103 +71,17 @@ class CourseBenchmarkTest(unittest.TestCase):
 
     def test_comparison_requires_matching_field_conditions_and_finished_laps(self):
         baseline = {"run_id": "a", "source": "field", "recording_complete": True,
-                    "course_sha256": "course", "map_evidence_sha256": "map", "chassis_sha256": "chassis",
+                    "map_sha256": "map", "chassis_sha256": "chassis", "direction": "ccw", "target_laps": 3,
                     "start_pose": [0, 0, 0],
-                    "status": "lap_completed", "parked": True, "first_command_to_finish_confirmation_ms": 11200}
-        candidate = dict(baseline, run_id="b", first_command_to_finish_confirmation_ms=9900)
-        delta = "candidate_minus_baseline_finish_confirmation_ms"
+                    "status": "lap_completed", "parked": True, "lap_times_ms": [3000, 4000, 4200]}
+        candidate = dict(baseline, run_id="b", lap_times_ms=[3000, 3500, 3400])
+        delta = "candidate_minus_baseline_ms"
         self.assertEqual(compare(baseline, candidate)[delta], -1300)
-        for changes in ({"source": "preflight"}, {"map_evidence_sha256": "other map"},
+        for changes in ({"source": "preflight"}, {"map_sha256": "other map"},
                         {"recording_complete": False}, {"status": "blocked"}, {"parked": False},
                         {"start_pose": [100, 0, 0]}):
             with self.subTest(changes=changes):
                 self.assertIsNone(compare(baseline, dict(candidate, **changes))[delta])
-
-    @unittest.skipUnless(find_spec("cv2") is not None, "LiDAR navigation requires OpenCV")
-    def test_legacy_map_keeps_the_same_course_for_both_registered_starts(self):
-        from course_map import CELL_MM, Pose, TURN_RADII
-        from lidar_nav import CourseEvidence, Waypoint, run as navigate
-
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "legacy-course.npz"
-            trace = [(0, 0, 0), (1200, 0, 0), (1200, 1200, math.pi / 2), (0, 1200, math.pi), (140, 0, 0)]
-            evidence = -np.ones((100, 100), np.int8)
-            evidence[-1] = 1
-            np.savez_compressed(source, evidence=evidence, origin=(-400, -400),
-                                resolution_mm=CELL_MM, direction=1, initial=trace[0], pose=trace[-1],
-                                axis=0, trace=trace, turns=4, status="lap_completed")
-            config = root / "chassis.ini"
-            config.write_text("fixture", encoding="utf-8")
-            speed_config = root / "speed-calibration.json"
-            speed_config.write_text(json.dumps({"chassis_sha256": sha256(config.read_bytes()).hexdigest(),
-                                                "bands": [{"target_cnt_s": 800, "peak_cnt_s": 1100,
-                                                           "coast_mm": 40, "min_turn_radius_mm": 550}]}), encoding="utf-8")
-            state = {"status": "ok", "count": 400, "motor_enable": 0, "motor_pwm": 0,
-                     "measured_encoder_rate": 0, "target_encoder_rate": 0}
-            gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda _: state, reply_json=json.dumps)
-            points = np.empty((0, 2))
-            scan = {"course": {"right": None, "segments": []}}
-            window = SimpleNamespace(target=Waypoint(850, 0, 0), corner=False, path=[None], limited_by="")
-            reports = []
-            for mode, fitted in (("segmented", Pose(134, 3, .01)), ("rolling", Pose(143, -2, -.01))):
-                benchmark = CourseBenchmark(root / "runs", source, mode, execute=False)
-                args = SimpleNamespace(map=benchmark.map, direction="ccw", new_lap=True, execute=False,
-                                       speed_calibration=None, seconds=20)
-                runner = SimpleNamespace(radii=TURN_RADII, scan=scan, max_rate=2000)
-
-                def settle(**_):
-                    runner.pose = fitted
-                    return points, state
-
-                runner.settle = settle
-                try:
-                    with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.FieldRun", return_value=runner),
-                          patch("lidar_nav.acquire", return_value=(scan, [points])), patch.object(CourseEvidence, "observe"),
-                          patch("lidar_nav.DEFAULT_CALIBRATION", speed_config),
-                          patch("lidar_nav.plan_course_window", return_value=window), patch("lidar_nav.record")):
-                        self.assertEqual(navigate(args, benchmark), 0)
-                finally:
-                    reports.append(benchmark.finish("verified_departure"))
-                copy = benchmark.directory / "speed-calibration.json"
-                if mode == "rolling":
-                    self.assertEqual(copy.read_bytes(), speed_config.read_bytes())
-                else:
-                    self.assertFalse(copy.exists())
-            first, second = reports
-            self.assertEqual(first["course_sha256"], second["course_sha256"])
-            self.assertEqual(first["finish_line"], [140, 0, 0])
-            self.assertEqual(first["finish_line"], second["finish_line"])
-            self.assertNotEqual(first["start_pose"], second["start_pose"])
-            self.assertEqual(first["speed_targets_cnt_s"], [530])
-            self.assertEqual(second["speed_targets_cnt_s"], [800])
-            self.assertEqual(second["speed_calibration_sha256"], sha256(speed_config.read_bytes()).hexdigest())
-
-    @unittest.skipUnless(find_spec("cv2") is not None, "LiDAR planner replay requires OpenCV")
-    def test_planner_replay_ranks_widths_using_the_saved_grid_and_points(self):
-        from course_map import Map, Pose, TURN_RADII
-        from course_route import CourseGate
-
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            run = CourseBenchmark(root, root / "course.npz", "segmented", execute=False)
-            free = np.ones((120, 120), bool)
-            wall = np.zeros_like(free)
-            wall[:, 68] = True
-            gates = (CourseGate(Pose(230, 0, 0)), CourseGate(Pose(520, 0, 0)),
-                     CourseGate(Pose(800, 0, 0), finish=True))
-            start = Pose(-95, 0, 0)
-            for occupied in (np.zeros_like(free), wall):
-                record_plan(run.emit, source="parked", grid=Map(free & ~occupied, occupied, (-1200, -1200)),
-                            start=start, gates=gates, index=0, radii=TURN_RADII, points=np.empty((0, 2)),
-                            deadline=5.0, gate_count=1, submitted_ns=1_000_000_000)
-            self.assertTrue(run.finish("preflight")["recording_complete"])
-            self.assertEqual(len(list(run.directory.glob("grid-*.npz"))), 2)
-            outcome = tune_planner([run.directory])
-            self.assertEqual((outcome["source"], outcome["cases"]), ("planning_replay", 2))
-            self.assertEqual(outcome["baseline"]["verified_cases"], 1)
-            self.assertEqual(outcome["candidates"][0]["verified_gates"], 3)
-            self.assertEqual(outcome["candidate_gate_count"], 3)
 
 
 if __name__ == "__main__":

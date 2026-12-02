@@ -108,7 +108,8 @@ class FieldRun:
     on_event = None
     motion_recorded = False
 
-    def __init__(self, grid: Map, passage: Goal, radii=TURN_RADII, *, on_pose=None, on_state=None, on_event=None):
+    def __init__(self, grid: Map, passage: Goal | None, radii=TURN_RADII, *,
+                 on_pose=None, on_state=None, on_event=None):
         from a733_chassis_ws import DEFAULT_CONFIG, FIELD_CONTROL_PRIORITY, daemon_request, reply_json
         from bev_segmentation import DEFAULT_MAX_TARGET_CNT_S, DEFAULT_WS_URL, VehicleIO, ws_frame, ws_recv
 
@@ -156,6 +157,8 @@ class FieldRun:
             if not scan or scan["sequence"] == self.seq:
                 time.sleep(.012)
                 continue
+            if self.passage is None and scan["course"].get("fov_deg") != 180:
+                raise TrialBlocked("LiDAR navigation requires the calibrated front 180-degree scan")
             observed_ns = time.monotonic_ns()
             self.seq = scan["sequence"]
             state = self.state()
@@ -166,8 +169,12 @@ class FieldRun:
             delta = (state["count"] - self.count) / COUNTS_PER_MM
             radii = REVERSE_RADII if delta < 0 or rate < 0 else self.radii
             anchored = parked_reference is not None and state["count"] == parked_reference[1] and stationary(state)
-            guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
-            points = scan_points(scan, rate, self.previous_steer, radii)
+            if self.passage is None:
+                guess = parked_reference[0] if anchored else self.pose
+                points = scan_points(scan)
+            else:
+                guess = parked_reference[0] if anchored else move(self.pose, delta, self.previous_steer, radii)
+                points = scan_points(scan, rate, self.previous_steer, radii)
             registration_started_ns = time.monotonic_ns()
             match = self.registration.locate(points, guess)
             if self.on_event is not None:
@@ -180,7 +187,8 @@ class FieldRun:
             if match is None:
                 registration_failed = True
                 continue
-            if require_clear and (not self.grid.clear(match[0]) or not self.passage.allows(match[0])):
+            if require_clear and (not self.grid.clear(match[0])
+                                  or (self.passage is not None and not self.passage.allows(match[0]))):
                 raise TrialBlocked("The localized footprint is blocked in the current map")
             self.pose, self.registration_error_mm = match
             self.registration_full_support = self.registration.full_support

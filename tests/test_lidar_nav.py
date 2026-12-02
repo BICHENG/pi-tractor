@@ -1,9 +1,10 @@
 import importlib.util
-from dataclasses import replace
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 import math
 from pathlib import Path
+from queue import Queue
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -18,23 +19,28 @@ if HAS_VISION_LIBRARIES:
     import numpy as np
 
     from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, Registration, move, plan, scan_points
-    from course_route import CourseGate, CourseRoute
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
-    from lidar_nav import (CourseContinuation, CourseEvidence, Lap, MapPreview, Waypoint, forward_sweep, get_plan,
-                           live_path_clear, plan_course_window, refresh_saved_clearance)
+    from course_benchmark import CourseBenchmark
+    from lidar_nav import CourseEvidence, drive_laps, local_drive
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
-class StraightGoals:
-    direction = 1
-    heading = 0
+@dataclass(frozen=True)
+class Waypoint:
+    x: float
+    y: float
+    yaw: float
+    radius: float = 85
 
-    def __init__(self, *goals):
-        self.goals = goals
+    def allows(self, pose):
+        return True
 
-    def candidates(self, pose, radii):
-        return ((goal, False) for goal in self.goals)
+    def reached(self, pose):
+        return self.distance(pose) <= self.radius
+
+    def distance(self, pose):
+        return math.hypot(self.x - pose.x, self.y - pose.y)
 
 
 @unittest.skipUnless(HAS_VISION_LIBRARIES, "LiDAR navigation requires OpenCV and NumPy")
@@ -42,6 +48,67 @@ class LidarNavigationTest(unittest.TestCase):
     def setUp(self):
         self.grid = Map(np.ones((120, 120), bool), np.zeros((120, 120), bool), (-1200, -1200))
         self.pose = Pose(-95, 0, 0)
+
+    def test_three_continuous_laps_stop_once_at_start(self):
+        home = Pose(0, 0, 0)
+        idle = {"count": 0, "status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0,
+                "motor_pwm": 0, "motor_enable": 0}
+        moving = {**idle, "target_encoder_rate": 530, "measured_encoder_rate": 530}
+        points = np.empty((0, 2))
+        turns = iter(np.arange(.05, 3 * math.tau + .091, .05))
+        scan = {"course": {"right": {"mm": 320, "heading_deg": 0}, "front_mm": 2000, "segments": []}}
+        runner = Mock(pose=home, scan=scan, radii=TURN_RADII)
+        runner.control.command_sent_ns = 1
+        runner.state.return_value = idle
+
+        def settle(**kwargs):
+            runner.pose = home
+            return points, idle
+
+        def step(_deadline):
+            angle = next(turns)
+            runner.pose = Pose(700 * math.sin(angle), 700 * (1 - math.cos(angle)), angle)
+            runner.scan = {**scan, "scan_monotonic_ns": round(angle * 1e9)}
+            return points, moving, time.monotonic() + .1
+
+        runner.settle.side_effect = settle
+        runner.next_scan.side_effect = step
+        slam = Mock()
+        slam.fuse.return_value = False
+        start_match = Mock()
+        start_match.locate.side_effect = lambda cloud, pose: (pose, 2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = root / "chassis.ini"
+            config.write_text("synthetic chassis")
+            gateway = SimpleNamespace(DEFAULT_CONFIG=config, daemon_request=lambda request: json.dumps(idle),
+                                      reply_json=lambda reply: reply)
+            args = SimpleNamespace(map=root / "course.npz", execute=True, benchmark="fixed", direction="ccw",
+                                   laps=3, seconds=10, speed_calibration=None)
+            with patch("course_benchmark.Queue", return_value=Queue()):
+                benchmark = CourseBenchmark(root / "runs", args.map, "fixed", execute=True)
+            with (patch.dict(sys.modules, a733_chassis_ws=gateway), patch("lidar_nav.acquire", return_value=[scan] * 10),
+                  patch("lidar_nav.load_slam", return_value=(slam, home)), patch("lidar_nav.FieldRun", return_value=runner),
+                  patch("lidar_nav.CourseEvidence"), patch("lidar_nav.scan_points", return_value=points),
+                  patch("lidar_nav.Preview"), patch("lidar_nav.Registration", return_value=start_match)):
+                self.assertEqual(drive_laps(args, benchmark), 0)
+            runner.halt.assert_called_once_with(hold_steering=True)
+            runner.release.assert_called_once_with()
+            self.assertGreater(runner.drive.call_count, 300)
+            self.assertEqual(benchmark.summary["laps"], 3)
+            self.assertEqual(len(benchmark.summary["lap_times_ms"]), 3)
+
+    def test_arc_steers_around_a_close_obstacle_or_stops(self):
+        runner = Mock(radii=TURN_RADII)
+        points = np.empty((0, 2))
+        runner.feasible.side_effect = lambda points, travel, steer, margin: steer == -.32
+        state = {"measured_encoder_rate": 530, "target_encoder_rate": 530}
+        steer, rate, _ = local_drive(runner, points, 0, state, time.monotonic() + .15, None)
+        self.assertEqual((steer, rate), (-.32, 530))
+        runner.feasible.side_effect = None
+        runner.feasible.return_value = False
+        with self.assertRaises(TrialBlocked):
+            local_drive(runner, points, 0, state, time.monotonic() + .15, None)
 
     def test_close_side_return_remains_in_plan_map(self):
         angle = np.linspace(0, math.tau, 144, endpoint=False)
@@ -56,25 +123,6 @@ class LidarNavigationTest(unittest.TestCase):
         x, y = np.rint((np.array(side_hit) - evidence.origin) / CELL_MM).astype(int)
         self.assertGreater(evidence.values[y, x], 0)
         self.assertFalse(evidence.grid().clear(pose))
-
-    def test_plan_can_choose_another_steer_for_a_live_obstacle(self):
-        points = np.array([(140, -137)])
-        goal = Waypoint(155, 0, 0, radius=48)
-
-        target, _, path = get_plan(self.grid, self.pose, StraightGoals(goal), TURN_RADII, points)
-
-        first = path[0]
-        self.assertLess(first.steer, 0)
-        self.assertFalse(forward_sweep(self.grid, self.pose, TURN_RADII, points, first.travel, 0))
-        self.assertTrue(forward_sweep(self.grid, self.pose, TURN_RADII, points, first.travel, first.steer))
-        self.assertTrue(target.reached(path[-1].end))
-
-    def test_live_returns_in_parked_margin_block_departure(self):
-        points = np.array([(-48, 134)])
-        goals = StraightGoals(Waypoint(580, 30, 0), Waypoint(140, 0, 0))
-
-        with self.assertRaises(TrialBlocked):
-            get_plan(self.grid, self.pose, goals, TURN_RADII, points)
 
     def test_front_sector_uses_the_calibrated_heading_and_keeps_near_obstacles(self):
         rays = [(35900, 42), (10, 400), (8900, 500), (8901, 600), (26900, 700), (26899, 800), (17900, 900)]
@@ -175,80 +223,6 @@ class LidarNavigationTest(unittest.TestCase):
         self.assertEqual([message["target_encoder_rate"] for message in messages], [0, 0, 0, 0, 0])
         self.assertEqual(runner.on_state.call_count, 5)
 
-    def test_map_checkpoint_includes_measured_speed_stops_and_whole_lap_time(self):
-        pose = Pose(0, 0, 0)
-        evidence = CourseEvidence(np.full((6, 6), -1, dtype=np.int8), (0, 0))
-        preview = MapPreview(evidence, Lap(pose, 0, 1))
-        state = {"status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0}
-        now = 100.
-        with TemporaryDirectory() as directory, patch("lidar_nav.time.monotonic", side_effect=lambda: now):
-            preview.live_path = Path(directory) / "live.json"
-            preview.saved_path = Path(directory) / "saved.json"
-            preview.start_run(state, whole_lap=True)
-            now = 100.05
-            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=250))
-            now = 100.10
-            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=500))
-            now = 100.13
-            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=800))
-            now = 100.17
-            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=620))
-            now = 100.30
-            preview.sample_chassis(dict(state, target_encoder_rate=530, measured_encoder_rate=620))
-            now = 101.
-            preview.note_stop("waypoint", moved=True)
-            preview.note_stop("replan", "Live clearance changed", moved=True)
-            preview.note_stop("blocked", "No verified departure", moved=False)
-            now = 103.50
-            preview.crossed_lap()
-            now = 103.90
-            preview.sample_chassis(state, force=True)
-            preview.finish_run(completed=True)
-            now = 105.
-            preview.status = "lap_completed"
-            preview.publish(pose, checkpoint=True)
-            data = json.loads(preview.saved_path.read_text(encoding="utf-8"))
-        self.assertEqual(data["run"]["speed"], [[0, 0, 0], [50, 530, 250], [130, 530, 800], [300, 530, 620], [3900, 0, 0]])
-        self.assertEqual(data["run"]["peak_cnt_s"], 800)
-        self.assertEqual(data["run"]["stops"], {"planned": 1, "protection": 1})
-        self.assertEqual(data["run"]["last_stop"], {"kind": "blocked", "reason": "No verified departure", "elapsed_ms": 1000})
-        self.assertEqual((data["run"]["elapsed_ms"], data["run"]["lap_ms"]), (3900, 3500))
-
-    def test_completing_a_resumed_trace_does_not_report_a_whole_lap_time(self):
-        pose = Pose(0, 0, 0)
-        evidence = CourseEvidence(np.full((6, 6), -1, dtype=np.int8), (0, 0))
-        preview = MapPreview(evidence, Lap(pose, 0, 1))
-        preview.start_run({"status": "ok", "target_encoder_rate": 0, "measured_encoder_rate": 0}, whole_lap=False)
-        preview.crossed_lap()
-        preview.finish_run(completed=True)
-        self.assertIsNone(preview.lap_ms)
-
-    def test_clear_straight_can_use_far_goal(self):
-        points = np.array([(800, 500)])
-        far = Waypoint(580, 30, 0)
-        goals = StraightGoals(far, Waypoint(140, 0, 0))
-
-        target, _, path = get_plan(self.grid, self.pose, goals, TURN_RADII, points)
-
-        self.assertEqual(target, far)
-        self.assertGreater(sum(step.travel for step in path), 650)
-        self.assertTrue(target.reached(path[-1].end))
-
-    def test_saved_route_requires_a_full_winding_and_start_line_crossing(self):
-        home = Pose(0, 0, 0)
-        trace = np.array([(0, 0, 0), (1300, 0, 0), (1300, 1400, math.pi/2),
-                          (0, 1400, math.pi), (0, 0, 0)])
-        route = CourseRoute(trace, home, 1)
-        finish = Pose(100, 0, 0)
-        self.assertFalse(route.done(finish, trace))
-        self.assertFalse(route.advance(finish))
-        for gate in route.gates:
-            self.assertTrue(route.advance(gate.pose))
-
-        self.assertFalse(route.done(finish, [(0, 0, 0), (75, 0, 0), (100, 0, 0)]))
-        self.assertFalse(route.done(Pose(-100, 0, 0), trace))
-        self.assertTrue(route.done(finish, trace))
-
     def test_short_forward_departure_requires_measured_stopping_distance(self):
         end = Pose(100, 0, 0)
         path = [Primitive(end, 100, 0)]
@@ -272,180 +246,6 @@ class LidarNavigationTest(unittest.TestCase):
                         runner.follow(path)
                     runner.drive.assert_not_called()
                 runner.halt.assert_called_once()
-
-    def test_saved_window_keeps_motion_across_observed_gates(self):
-        route = SimpleNamespace(index=0, gates=(CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)),
-                                                CourseGate(Pose(840, 0, 0), finish=True)))
-        scan = np.empty((0, 2))
-        runner = FieldRun.__new__(FieldRun)
-        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
-        runner.previous_steer = 0
-        until = time.monotonic() + 5
-        window = plan_course_window(self.grid, self.pose, route.gates, 0, TURN_RADII, scan, until, gate_count=3)
-        runner.passage = window.target
-        steering, rate = 0.0, 0.0
-        crossed = []
-
-        def fresh_scan(_deadline):
-            runner.pose = move(runner.pose, rate / (10 * COUNTS_PER_MM), steering)
-            return scan, {"measured_encoder_rate": rate}, until + 1
-
-        def drive(steer, target, valid_until):
-            nonlocal steering, rate
-            self.assertLessEqual(valid_until, until)
-            steering, rate = steer, target
-
-        def observe(pose, _state):
-            if CourseRoute.advance(route, pose):
-                self.assertGreater(rate, 0)
-                crossed.append(route.index)
-
-        runner.next_scan, runner.drive, runner.halt = fresh_scan, drive, Mock()
-        with patch("mapped_course.record"):
-            runner.follow(window.path, deadline=until, on_progress=observe)
-
-        self.assertEqual(crossed, [1, 2, 3])
-        runner.halt.assert_called_once()
-
-    def test_a_route_to_a_later_gate_cannot_skip_the_first_gate(self):
-        gates = (CourseGate(Pose(250, 1700, 0)), CourseGate(Pose(540, 0, 0), finish=True))
-        with patch("lidar_nav.plan_course_gate", side_effect=TrialBlocked("First gate is unreachable")):
-            with self.assertRaisesRegex(TrialBlocked, "First gate is unreachable"):
-                plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
-                                   time.monotonic() + 2, gate_count=2)
-
-    def test_a_straight_finish_still_requires_the_offset_checkpoint(self):
-        gates = (CourseGate(Pose(485, -275, -.1)), CourseGate(Pose(925, 0, 0), finish=True))
-        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, np.empty((0, 2)),
-                                    time.monotonic() + 5, gate_count=2)
-
-        self.assertEqual(window.next_gate, 2)
-        self.assertTrue(gates[-1].contains(window.path[-1].end))
-        self.assertLess(min(step.end.y for step in window.path), -70)
-
-    def test_rolling_window_plans_around_live_obstacle_missing_from_saved_map(self):
-        gates = (CourseGate(Pose(490, -110, 0)), CourseGate(Pose(890, 0, 0), finish=True))
-        live = np.array([(305, y) for y in range(-30, 31, 12)])
-        path = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, live,
-                                  time.monotonic() + 5, gate_count=2)
-
-        self.assertGreaterEqual(path.next_gate, 1)
-        self.assertTrue(live_path_clear(live, self.pose, path.path, TURN_RADII))
-        self.assertGreater(max(abs(step.end.y) for step in path.path), 140)
-        self.assertFalse(self.grid.occupied.any())
-
-    def test_local_plan_explores_the_detour_before_entering_the_short_approach(self):
-        near = Waypoint(300, 0, 0)
-        beyond = Waypoint(710, 235, 0)
-        live = np.array([(535, y) for y in range(-30, 31, 10)])
-
-        target, corner, path = get_plan(self.grid, self.pose, StraightGoals(near, beyond), TURN_RADII, live)
-
-        self.assertEqual(target, beyond)
-        self.assertFalse(corner)
-        self.assertTrue(live_path_clear(live, self.pose, path, TURN_RADII))
-        self.assertTrue(beyond.reached(path[-1].end))
-
-    def test_a_verified_first_gate_can_be_followed_while_the_next_is_unavailable(self):
-        gates = (CourseGate(Pose(250, 0, 0)), CourseGate(Pose(540, 1700, 0), finish=True))
-        pose = Pose(self.pose.x, self.pose.y, np.float64(self.pose.yaw))
-        with patch("lidar_nav.plan_course_gate", side_effect=TrialBlocked("Fallback is unavailable")):
-            window = plan_course_window(self.grid, pose, gates, 0, TURN_RADII, np.empty((0, 2)),
-                                        time.monotonic() + 3, gate_count=2)
-        self.assertEqual(window.next_gate, 1)
-        self.assertTrue(gates[0].contains(window.path[-1].end))
-        self.assertEqual(json.dumps(window.corner), "false")
-
-    def test_rolling_path_joins_while_driving_or_stops_within_its_checked_prefix(self):
-        gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0)), CourseGate(Pose(840, 0, 0), finish=True))
-        scan = np.empty((0, 2))
-        for condition, reason in (
-            ("ready", ""), ("late", ""),
-            ("bad_seam", "does not join the verified endpoint"), ("lidar_lost", "LiDAR sweeps timed out"),
-        ):
-            with self.subTest(condition=condition), patch("mapped_course.record"), patch("lidar_nav.record"):
-                runner = FieldRun.__new__(FieldRun)
-                runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
-                runner.previous_steer = 0
-                until = time.monotonic() + 5
-                window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, scan, until, gate_count=1)
-                runner.passage = window.target
-                rate, sweeps = 0.0, 0
-
-                def fresh_scan(_deadline):
-                    nonlocal sweeps
-                    sweeps += 1
-                    if condition == "lidar_lost" and sweeps == 7:
-                        return None
-                    runner.pose = move(runner.pose, rate / (10 * COUNTS_PER_MM), 0)
-                    return scan, {"measured_encoder_rate": rate}, until
-
-                def drive(_steer, rate_command, _valid):
-                    nonlocal rate
-                    rate = rate_command
-
-                def submit(fn, *args, **kwargs):
-                    result = fn(*args, **kwargs)
-                    if condition == "bad_seam":
-                        result = replace(result, start=self.pose)
-                    return Mock(done=lambda: condition == "bad_seam" or (condition == "ready" and sweeps >= 8),
-                                result=Mock(return_value=result))
-
-                planner, appended = Mock(), Mock()
-                planner.submit.side_effect = submit
-                rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, until, appended)
-                rolling.prefetch(self.pose, scan)
-                runner.next_scan, runner.drive, runner.halt = fresh_scan, Mock(side_effect=drive), Mock()
-
-                if condition == "ready":
-                    runner.follow(window.path, continuation=rolling)
-                    appended.assert_called_once()
-                    self.assertGreater(runner.pose.x, 750)
-                elif condition == "late":
-                    self.assertEqual(runner.follow(window.path, continuation=rolling),
-                                     "Waiting for the next verified route at the waypoint")
-                    self.assertTrue(window.target.reached(runner.pose))
-                    self.assertLess(runner.pose.x + FORWARD_COAST_MM, window.path[-1].end.x + 85)
-                    appended.assert_not_called()
-                else:
-                    with self.assertRaisesRegex(TrialBlocked, reason):
-                        runner.follow(window.path, continuation=rolling)
-                    appended.assert_not_called()
-                    self.assertLess(runner.pose.x + (FORWARD_COAST_MM if rate else 0), window.path[-1].end.x)
-                if condition == "bad_seam":
-                    runner.drive.assert_not_called()
-                else:
-                    runner.drive.assert_called()
-                runner.halt.assert_called_once()
-
-    def test_queued_route_extension_expires_during_its_own_planning_window(self):
-        gates = (CourseGate(Pose(240, 0, 0)), CourseGate(Pose(540, 0, 0), finish=True))
-        points = np.empty((0, 2))
-        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, points,
-                                    time.monotonic() + 3, gate_count=1)
-        planner = Mock()
-        for lap_deadline, expected in ((220.0, 104.0), (102.0, 102.0)):
-            rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, lap_deadline)
-            with patch("lidar_nav.time.monotonic", return_value=100.0):
-                rolling.prefetch(self.pose, points)
-            self.assertEqual(planner.submit.call_args.args[-1], expected)
-
-    def test_rolling_route_retries_once_with_a_new_scan_while_prefix_remains(self):
-        gates = (CourseGate(Pose(690, 0, 0)), CourseGate(Pose(970, 0, 0), finish=True))
-        points = np.empty((0, 2))
-        deadline = time.monotonic()+5
-        window = plan_course_window(self.grid, self.pose, gates, 0, TURN_RADII, points, deadline, gate_count=1)
-        planner = Mock()
-        planner.submit.return_value = Mock(done=lambda: True)
-        planner.submit.return_value.result.side_effect = TrialBlocked("The route planning deadline expired")
-        rolling = CourseContinuation(planner, self.grid, gates, TURN_RADII, window, deadline)
-        newer = np.array([[1000, 130]])
-        with patch("lidar_nav.record"):
-            self.assertIsNone(rolling(self.pose, points))
-            self.assertIsNone(rolling(self.pose, newer))
-            self.assertIsNone(rolling(self.pose, newer))
-        self.assertEqual(planner.submit.call_count, 2)
-        np.testing.assert_allclose(planner.submit.call_args.args[-2], [[1000 + self.pose.x-window.path[-1].end.x, 130]])
 
     def test_controller_rejoins_only_along_a_verified_forward_arc(self):
         end = move(self.pose, 900, 0)
@@ -612,39 +412,6 @@ class LidarNavigationTest(unittest.TestCase):
         with patch("mapped_course.record"), self.assertRaisesRegex(TrialBlocked, "timed out"):
             runner.follow(straight, speed_calibration=calibration)
         self.assertEqual(runner.drive.call_args.args[1], 1250)
-
-    def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):
-        angle = np.linspace(0, math.tau, 144, endpoint=False)
-        stale_hit = np.array([-48, 134])
-        clear = np.vstack((800 * np.column_stack((np.cos(angle), np.sin(angle))), stale_hit * 5))
-        blocked = np.vstack((clear, stale_hit))
-        parked = {"status": "ok", "count": 100, "motor_enable": 0, "motor_pwm": 0,
-                  "measured_encoder_rate": 0, "target_encoder_rate": 0}
-        for interrupted in (False, True):
-            with self.subTest(interrupted=interrupted):
-                evidence = CourseEvidence()
-                evidence.observe(self.pose, [clear, clear])
-                x, y = np.rint((stale_hit - evidence.origin) / CELL_MM).astype(int)
-                evidence.values[y, x] = 12
-                runner = FieldRun.__new__(FieldRun)
-                runner.pose, runner.radii = self.pose, TURN_RADII
-                runner.grid = evidence.grid()
-                self.assertFalse(runner.grid.clear(self.pose))
-                fresh = (clear, parked, 1)
-                runner.next_scan = Mock(return_value=fresh)
-
-                if interrupted:
-                    runner.next_scan.side_effect = [fresh] * 12 + [(blocked, parked, 1)]
-                    with self.assertRaisesRegex(TrialBlocked, "Live LiDAR blocks the parked footprint"):
-                        refresh_saved_clearance(runner, evidence, parked, time.monotonic()+5)
-                    self.assertEqual(evidence.values[y, x], 12)
-                    self.assertFalse(runner.grid.clear(self.pose))
-                else:
-                    _, _, grid = refresh_saved_clearance(runner, evidence, parked, time.monotonic()+5)
-                    self.assertLess(evidence.values[y, x], 0)
-                    self.assertTrue(grid.clear(self.pose))
-                    self.assertGreaterEqual(runner.next_scan.call_count, 24)
-                self.assertEqual(runner.pose, self.pose)
 
 
 if __name__ == "__main__":

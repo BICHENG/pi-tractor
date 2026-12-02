@@ -1190,13 +1190,12 @@ function updateLidarRun(){
   if(!run) return;
   text("lidarRunElapsed", lidarDuration(run.elapsed_ms));
   const bench = run.benchmark;
-  text("lidarRunLapLabel", bench ? "终点确认用时" : "整圈用时");
-  text("lidarRunLap", lidarDuration(bench ? bench.first_command_to_finish_confirmation_ms : run.lap_ms));
+  text("lidarRunLap", lidarDuration(run.lap_ms ?? bench?.first_command_to_finish_confirmation_ms));
   text("lidarRunPlannedStops", run.stops?.planned ?? "—");
   text("lidarRunProtectionStops", run.stops?.protection ?? "—");
   $("lidarBenchmark").hidden = !bench;
   if(bench){
-    const mode = bench.mode === "segmented" ? "固定速度分段" : "滚动规划";
+    const mode = bench.mode === "rolling" ? "滚动调速" : "固定速度";
     text("lidarBenchmarkHeading", `${mode}实测${bench.recording_complete === false ? " · 记录有缺失" : ""}`);
     const metrics = bench.metrics;
     for(const [id, key, unit] of [
@@ -1312,8 +1311,9 @@ async function pollLidarMap(){
     if(data.updated_ms !== lidarMap?.updated_ms){
       lidarMap = data.grid ? data : null;
       lidarMapRaster = lidarMap ? rasterLidarMap(data.grid) : null;
-      const gates = data.run?.gates;
-      text("lidarMapProgress", lidarMapRaster ? `已通过 ${data.turns} 个弯 · ${data.laps} 圈${gates ? ` · 检查点 ${gates[0]}/${gates[1]}` : ""}` : "");
+      text("lidarMapProgress", lidarMapRaster ? (data.target_laps
+        ? data.laps + " / " + data.target_laps + " 圈"
+        : (data.laps ?? 0) + " 圈") : "");
       updateLidarRun();
       drawLidarMap();
       drawLidarSpeed();

@@ -1,8 +1,11 @@
 import importlib.util
 from dataclasses import replace
+from hashlib import sha256
+import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
 import unittest
@@ -16,6 +19,7 @@ if HAS_VISION_LIBRARIES:
 
     from course_map import CELL_MM, TURN_RADII, Map, Pose, Primitive, move
     from course_route import CourseGate, CourseRoute
+    from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from lidar_nav import CourseContinuation, CourseEvidence, Waypoint, forward_sweep, get_plan, plan_course_window, refresh_saved_clearance
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun
@@ -206,6 +210,76 @@ class LidarNavigationTest(unittest.TestCase):
                     runner.drive.assert_not_called()
                 else:
                     runner.drive.assert_called()
+                runner.halt.assert_called_once()
+
+    def test_speed_calibration_rejects_a_changed_chassis_and_unmeasured_rates(self):
+        with TemporaryDirectory() as directory:
+            chassis = Path(directory) / "chassis.ini"
+            chassis.write_bytes(b"[drive.pid]\nkp = 0.5\n")
+            profile = Path(directory) / "speed.json"
+            profile.write_text(json.dumps({"chassis_sha256": sha256(chassis.read_bytes()).hexdigest(), "bands": [
+                {"target_cnt_s": 800, "peak_cnt_s": 900, "coast_mm": 28, "min_turn_radius_mm": 240},
+                {"target_cnt_s": 2000, "peak_cnt_s": 2200, "coast_mm": 65, "min_turn_radius_mm": 500},
+            ]}), encoding="utf-8")
+            calibration = SpeedCalibration.load(profile, chassis, 5000)
+            self.assertEqual(calibration.bands[-1].curvature, 1 / 2500)
+            with self.assertRaisesRegex(ValueError, "outside the measured calibration"):
+                calibration.current_limits(2300, 2000)
+            chassis.write_bytes(b"[drive.pid]\nkp = 0.8\n")
+            with self.assertRaisesRegex(ValueError, "settings changed"):
+                calibration.check_chassis()
+            with self.assertRaisesRegex(ValueError, "different chassis settings"):
+                SpeedCalibration.load(profile, chassis, 5000)
+
+    def test_measured_speed_bands_slow_before_a_turn_and_respect_live_clearance(self):
+        calibration = SpeedCalibration((SpeedBand(800, 900, 28, 1/240), SpeedBand(1250, 1350, 45, 1/500),
+                                        SpeedBand(2000, 2200, 65, 1/2500)))
+        turn_start = move(self.pose, 600, 0)
+        turn_end = move(turn_start, 160, .68)
+        finish = move(turn_end, 270, 0)
+        path = [Primitive(turn_start, 600, 0), Primitive(turn_end, 160, .68), Primitive(finish, 270, 0)]
+        runner = FieldRun.__new__(FieldRun)
+        runner.pose, runner.grid, runner.radii = self.pose, self.grid, TURN_RADII
+        runner.registration_error_mm, runner.previous_steer = 3, 0
+        runner.passage = Waypoint(finish.x, finish.y, finish.yaw, radius=26)
+        target = measured = 0
+        commands = []
+
+        def fresh_scan(_deadline):
+            nonlocal measured
+            measured += max(-450, min(450, target-measured))
+            runner.pose = move(runner.pose, measured / (10 * COUNTS_PER_MM), runner.previous_steer)
+            return np.empty((0, 2)), {"measured_encoder_rate": measured, "target_encoder_rate": target}, time.monotonic()+.16
+
+        def drive(steer, request, _valid):
+            nonlocal target
+            target = request
+            runner.previous_steer = steer
+            commands.append((runner.pose.x, request))
+
+        runner.next_scan, runner.drive, runner.halt = fresh_scan, drive, Mock()
+        with patch("mapped_course.record"):
+            runner.follow(path, speed_calibration=calibration)
+        prefix = [(x, rate) for x, rate in commands if x < turn_start.x]
+        self.assertEqual({rate for _, rate in prefix}, {800, 1250, 2000})
+        self.assertLess(max(x for x, rate in prefix if rate == 2000), turn_start.x-calibration.bands[-1].stopping)
+        runner.halt.assert_called_once()
+
+        straight_end = move(self.pose, 900, 0)
+        straight = [Primitive(straight_end, 900, 0)]
+        for error, hits, running, expected in ((24, [], 0, 1250), (3, [(190, 0)], 0, 800), (3, [(190, 0)], 2000, 0)):
+            with self.subTest(error=error, hits=hits, running=running), patch("mapped_course.record"):
+                runner.pose, runner.registration_error_mm, runner.previous_steer = self.pose, error, 0
+                runner.passage = Waypoint(straight_end.x, straight_end.y, straight_end.yaw, radius=26)
+                telemetry = {"measured_encoder_rate": running, "target_encoder_rate": running}
+                runner.next_scan = Mock(side_effect=[(np.asarray(hits).reshape(-1, 2), telemetry, time.monotonic()+.16), None])
+                runner.drive, runner.halt = Mock(), Mock()
+                with self.assertRaisesRegex(TrialBlocked, "timed out" if expected else "clear braking arc"):
+                    runner.follow(straight, speed_calibration=calibration)
+                if expected:
+                    self.assertEqual(runner.drive.call_args.args[1], expected)
+                else:
+                    runner.drive.assert_not_called()
                 runner.halt.assert_called_once()
 
     def test_saved_parking_cell_clears_only_with_consistent_fresh_sweeps(self):

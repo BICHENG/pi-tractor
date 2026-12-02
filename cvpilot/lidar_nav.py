@@ -24,6 +24,7 @@ import numpy as np
 from course_map import (AXLE_TO_LIDAR, BODY_MM, CELL_MM, REVERSE_RADII, Map, Pose, Primitive, Registration,
                         assemble, move, plan, scan_points, yaw_delta)
 from course_route import CourseGate, CourseRoute
+from course_speed import DEFAULT_CALIBRATION, SpeedCalibration
 from course_trial import TrialBlocked, fetch_scan, stationary
 from mapped_course import (FORWARD_LOOKAHEAD_MM, FORWARD_STOP_MM, LIVE_CLEARANCE_MM, REVERSE_COMMAND_S, REVERSE_DISTANCE_MM,
                            FieldRun, check_reverse_sweep, choose_path, live_arc_clear, record, verify_reverse_exit)
@@ -710,7 +711,7 @@ def refresh_saved_clearance(runner: FieldRun, evidence: CourseEvidence, state: d
 
 
 def run(args: argparse.Namespace) -> int:
-    from a733_chassis_ws import daemon_request, reply_json
+    from a733_chassis_ws import DEFAULT_CONFIG, daemon_request, reply_json
 
     before = json.loads(reply_json(daemon_request("state")))
     if not stationary(before):
@@ -759,6 +760,13 @@ def run(args: argparse.Namespace) -> int:
             preview.publish(pose)
 
     runner = FieldRun(grid, Waypoint(seed.x, seed.y, seed.yaw), on_pose=on_pose)
+    calibration = None
+    if args.speed_calibration is not None or DEFAULT_CALIBRATION.is_file():
+        try:
+            calibration = SpeedCalibration.load(args.speed_calibration or DEFAULT_CALIBRATION, DEFAULT_CONFIG, runner.max_rate)
+        except ValueError as error:
+            raise TrialBlocked(str(error)) from error
+        record("speed_calibration", targets=[band.target for band in calibration.bands])
     runner.count, runner.pose = after["count"], seed
     points, state = runner.settle(initial=True, require_clear=False)
     if state["count"] != after["count"]:
@@ -929,7 +937,8 @@ def run(args: argparse.Namespace) -> int:
                             on_append=lambda pose, steps: preview.set_path(pose, steps, runner.radii, append=True))
                         continuation.prefetch(runner.pose, points)
                     runner.follow(path, fixed_steering=recovering, deadline=end if route is not None else None,
-                                  on_progress=record_gate if route is not None else None, continuation=continuation)
+                                  on_progress=record_gate if route is not None else None, continuation=continuation,
+                                  speed_calibration=calibration if route is not None else None)
             except TrialBlocked as error:
                 record("replan", reason=str(error))
             finally:
@@ -983,6 +992,7 @@ def main() -> int:
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--allow-reverse", action="store_true", help="Allow checked reverse maneuvers within one second per lap")
     parser.add_argument("--new-lap", action="store_true", help="Reuse the map and start a lap at the current parked pose")
+    parser.add_argument("--speed-calibration", type=Path, help="Measured braking and turning limits for this chassis")
     parser.add_argument("--seconds", type=int, choices=range(15,241), default=180, metavar="15–240")
     args = parser.parse_args()
     with Path("/run/pi-tractor-lidar-navigation.lock").open("w", encoding="utf-8") as lock:

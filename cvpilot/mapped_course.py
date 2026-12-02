@@ -15,13 +15,12 @@ import numpy as np
 
 from course_map import (ARC_SAMPLE_MM, AXLE_TO_LIDAR, BODY_MM, REVERSE_RADII, TURN_RADII, Goal, Map, Passage, Pose, Registration,
                         move, plan, scan_points, yaw_delta)
-from course_trial import SCAN_DEADLINE_S, TrialBlocked, fetch_scan, stationary, steering_request
+from course_speed import (COUNTS_PER_MM, FORWARD_COAST_MM, FORWARD_STOP_MM, SpeedCalibration, curvature, route_curvature,
+                          stopping_distance)
+from course_trial import TrialBlocked, fetch_scan, stationary, steering_request
 
-COUNTS_PER_MM = 4.85
 FORWARD_RATE = 530
-FORWARD_STOP_MM = 48
 FORWARD_LOOKAHEAD_MM = 55
-FORWARD_COAST_MM = 27  # Rounded up from the last moving sample to the measured stop.
 TRACK_SAMPLE_MM = 9
 LIVE_CLEARANCE_MM = 8
 REVERSE_RATE = 820
@@ -46,6 +45,21 @@ def live_arc_clear(points: np.ndarray, length: float, steer: float, radii, *, ma
         inside = ((rear - AXLE_TO_LIDAR - margin <= along) & (along <= front - AXLE_TO_LIDAR + margin)
                   & (np.abs(across) <= side + margin))
         if inside.any():
+            return False
+    return True
+
+
+def live_corridor_clear(points, pose, ahead, margin):
+    x, y, heading = pose.lidar()
+    a, b = math.cos(heading), math.sin(heading)
+    px, py = points.T
+    world_x, world_y = x + a * px - b * py, y + b * px + a * py
+    rear, front, half_width = BODY_MM
+    for sample in ahead:
+        a, b = math.cos(sample.yaw), math.sin(sample.yaw)
+        dx, dy = world_x - sample.x, world_y - sample.y
+        along, across = a * dx + b * dy, -b * dx + a * dy
+        if ((along >= rear - margin) & (along <= front + margin) & (np.abs(across) <= half_width + margin)).any():
             return False
     return True
 
@@ -101,6 +115,7 @@ class FieldRun:
         self.seq = -1
         self.count = 0
         self.previous_steer = 0.0
+        self.registration_error_mm = math.inf
         self.initial = self.state()
         self.claimed = False
         if self.control.config.get("websocket_url", DEFAULT_WS_URL) != DEFAULT_WS_URL:
@@ -139,7 +154,7 @@ class FieldRun:
                 raise TrialBlocked("Live LiDAR could not register to the map")
             if require_clear and (not self.grid.clear(match[0]) or not self.passage.allows(match[0])):
                 raise TrialBlocked("The localized footprint is blocked in the current map")
-            self.pose, error = match
+            self.pose, self.registration_error_mm = match
             self.count = state["count"]
             self.scan = scan
             if self.on_pose is not None and not anchored:
@@ -266,19 +281,22 @@ class FieldRun:
         return elapsed
 
     def follow(self, path, *, fixed_steering: bool = False, deadline: float | None = None,
-               on_progress=None, continuation=None) -> None:
+               on_progress=None, continuation=None, speed_calibration: SpeedCalibration | None = None) -> None:
         samples = [self.pose]
         stations = [0.0]
         commands = [path[0].steer]
+        curvatures = [curvature(path[0].steer, self.radii)]
 
         def append_steps(steps):
             for primitive in steps:
                 base, start_mm = samples[-1], stations[-1]
                 intervals = max(2, math.ceil(primitive.travel / TRACK_SAMPLE_MM))
+                bend = curvature(primitive.steer, self.radii)
                 for distance in np.linspace(0, primitive.travel, intervals + 1)[1:]:
                     samples.append(move(base, float(distance), primitive.steer, self.radii))
                     stations.append(start_mm + float(distance))
                     commands.append(primitive.steer)
+                    curvatures.append(bend)
 
         append_steps(path)
         index, cycles = 0, 0
@@ -308,43 +326,91 @@ class FieldRun:
                 tracking_error = math.hypot(closest.x - x, closest.y - y)
                 if tracking_error > 32:
                     raise TrialBlocked("Tracking diverged from the mapped route")
-                rate = max(FORWARD_RATE, abs(state["measured_encoder_rate"])) / COUNTS_PER_MM
-                stopping = max(FORWARD_STOP_MM, rate * SCAN_DEADLINE_S + FORWARD_COAST_MM)
-                if continuation is not None and stations[-1] - stations[index] <= stopping + tracking_error + TRACK_SAMPLE_MM:
+                measured = float(state["measured_encoder_rate"])
+                remaining = stations[-1] - stations[index] - tracking_error - TRACK_SAMPLE_MM
+                allowed_curvature = math.inf
+                bands = (None,)
+                stopping = stopping_distance(max(FORWARD_RATE, abs(measured)))
+                if speed_calibration is not None:
+                    target = float(state["target_encoder_rate"])
+                    try:
+                        stopping, allowed_curvature = speed_calibration.current_limits(measured, target)
+                    except ValueError as error:
+                        raise TrialBlocked(str(error)) from error
+                    if route_curvature(stations, curvatures, index, stopping) > allowed_curvature:
+                        raise TrialBlocked("The current speed is too high for the upcoming turn")
+                    if max(measured, target) > 1000 and not self.feasible(
+                            points, stopping, self.previous_steer, margin=LIVE_CLEARANCE_MM):
+                        raise TrialBlocked("Measured speed requires a clear braking arc")
+                    if not math.isfinite(self.registration_error_mm):
+                        raise TrialBlocked("LiDAR registration confidence is unavailable")
+                    registration_error = self.registration_error_mm
+                    bands = tuple(speed_calibration.eligible(
+                        stations, curvatures, index, error=registration_error,
+                        tracking=tracking_error, heading=abs(yaw_delta(self.pose.yaw, closest.yaw)),
+                        seconds_left=min(valid, deadline)-time.monotonic()))
+                if continuation is not None and remaining <= stopping:
                     raise TrialBlocked("The next route segment is unavailable within stopping distance")
-                aim_index = bisect_right(stations, stations[index] + FORWARD_LOOKAHEAD_MM, lo=index + 1) - 1
-                aim = samples[aim_index]
                 a, b = math.cos(self.pose.yaw), math.sin(self.pose.yaw)
-                dx, dy = aim.x - x, aim.y - y
-                along, across = a * dx + b * dy, -b * dx + a * dy
-                if along <= 12:
-                    raise TrialBlocked("The next mapped waypoint is behind the rear axle")
-                radius = self.radii[0] if across > 0 else self.radii[1]
-                pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
                 scheduled = commands[min(index + 2, len(commands) - 1)]
-                travel = min(FORWARD_LOOKAHEAD_MM, math.hypot(dx, dy))
                 options = []
-                candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
-                for sweep in dict.fromkeys((max(stopping, travel), stopping)):
-                    for candidate in candidates:
-                        if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM):
+                for band in bands:
+                    request = FORWARD_RATE if band is None else band.target
+                    braking = stopping if band is None else max(stopping, band.stopping)
+                    curve_limit = allowed_curvature if band is None else min(allowed_curvature, band.curvature)
+                    if continuation is not None and remaining <= braking:
+                        continue
+                    if band is not None and band is not speed_calibration.bands[0]:
+                        end = bisect_right(stations, stations[index] + band.preview, lo=index + 1)
+                        margin = LIVE_CLEARANCE_MM + (30 if request > 1000 else 18)
+                        if not live_corridor_clear(points, self.pose, samples[index:end:2], margin):
                             continue
-                        expected = move(self.pose, min(travel, sweep), candidate, self.radii)
-                        alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
-                        cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
-                                + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
-                        options.append((cost, candidate))
+                    if request > 1000 and (curvature(self.previous_steer, self.radii) > curve_limit
+                                           or not self.feasible(points, braking, self.previous_steer, margin=LIVE_CLEARANCE_MM)):
+                        continue
+                    lookahead = FORWARD_LOOKAHEAD_MM
+                    if band is not None:
+                        lookahead = max(lookahead, min(160, max(request, measured) / COUNTS_PER_MM * .34))
+                    aim_index = bisect_right(stations, stations[index] + lookahead, lo=index + 1) - 1
+                    aim = samples[aim_index]
+                    dx, dy = aim.x - x, aim.y - y
+                    along, across = a * dx + b * dy, -b * dx + a * dy
+                    if along <= 12:
+                        raise TrialBlocked("The next mapped waypoint is behind the rear axle")
+                    radius = self.radii[0] if across > 0 else self.radii[1]
+                    pursuit = max(-1.0, min(1.0, -2 * radius * across / (dx*dx + dy*dy)))
+                    travel = min(lookahead, math.hypot(dx, dy))
+                    candidates = (scheduled,) if fixed_steering else (pursuit, scheduled, -1, -.65, -.32, 0, .32, .65, 1)
+                    for sweep in dict.fromkeys((max(braking, travel), braking)):
+                        for candidate in candidates:
+                            if curvature(candidate, self.radii) > curve_limit:
+                                continue
+                            if not self.feasible(points, sweep, candidate, margin=LIVE_CLEARANCE_MM):
+                                continue
+                            expected = move(self.pose, min(travel, sweep), candidate, self.radii)
+                            alignment = 75 * yaw_delta(expected.yaw, aim.yaw)
+                            cost = ((expected.x - aim.x) ** 2 + (expected.y - aim.y) ** 2
+                                    + alignment ** 2 + 32 * (candidate - scheduled) ** 2)
+                            options.append((cost, candidate))
+                        if options:
+                            break
                     if options:
                         break
                 if not options:
                     raise TrialBlocked("Live clearance requires a new forward path")
                 steering = min(options)[1]
-                self.drive(steering, FORWARD_RATE, min(valid, deadline))
+                if speed_calibration is not None:
+                    try:
+                        speed_calibration.check_chassis()
+                    except ValueError as error:
+                        raise TrialBlocked(str(error)) from error
+                self.drive(steering, request, min(valid, deadline))
                 cycles += 1
                 if cycles == 1 or cycles % 5 == 0:
                     record("forward", x=round(x), y=round(y),
                            yaw=round(math.degrees(self.pose.yaw), 1), waypoint=index,
-                           steering=round(steering, 2))
+                           steering=round(steering, 2), target_cnt_s=request, measured_cnt_s=round(measured),
+                           stop_mm=round(braking, 1))
         finally:
             self.halt()
         raise TrialBlocked("The forward passage reached its time limit")

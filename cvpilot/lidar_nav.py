@@ -26,6 +26,7 @@ from mapped_course import FORWARD_RATE, LIVE_CLEARANCE_MM, FieldRun, live_arc_cl
 DEFAULT_MAP = BENCHMARK_DIRECTORY.parent / "map.npz"
 START_RADIUS_MM = 150
 PREVIEW_MM = 180
+TURN_BLEND_MM = 110
 LOCAL_STEERS = (0, -.32, .32, -.65, .65, -1, 1)
 REJOIN_REVERSE_RATE = 650
 REJOIN_REVERSE_SWEEP_MM = 140
@@ -37,6 +38,18 @@ class NoForwardArc(TrialBlocked):
     pass
 
 
+def turn_entry_mm(direction: int, radii: tuple[float, float]) -> float:
+    return radii[0 if direction > 0 else 1] + OUTER_OFFSET_MM - AXLE_TO_LIDAR
+
+
+def start_on_straight(scan: dict, direction: int, radii: tuple[float, float]) -> bool:
+    course = scan["course"]
+    outer = course.get("right" if direction > 0 else "left")
+    ahead = front_wall(course["segments"], max_slope=1.15)
+    return (outer is not None and abs(outer["heading_deg"]) <= 10
+            and (ahead is None or ahead >= turn_entry_mm(direction, radii) + TURN_BLEND_MM + START_RADIUS_MM))
+
+
 def wall_steer(scan: dict, direction: int, radii: tuple[float, float]) -> float:
     course = scan["course"]
     outer = "right" if direction > 0 else "left"
@@ -44,9 +57,8 @@ def wall_steer(scan: dict, direction: int, radii: tuple[float, float]) -> float:
     ahead = front_wall(course["segments"], max_slope=1.15)
     if ahead is None:
         return lane
-    radius = radii[0 if direction > 0 else 1]
-    entry = radius + OUTER_OFFSET_MM - AXLE_TO_LIDAR
-    turning = max(0., min(1., (entry + 110 - ahead) / 110))
+    entry = turn_entry_mm(direction, radii)
+    turning = max(0., min(1., (entry + TURN_BLEND_MM - ahead) / TURN_BLEND_MM))
     return (1 - turning) * lane - direction * turning
 
 
@@ -451,6 +463,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
         raise TrialBlocked("The chassis moved during LiDAR startup")
     home = runner.pose
     laps = Laps(home, 1 if args.direction == "ccw" else -1, args.laps)
+    if not start_on_straight(runner.scan, laps.direction, runner.radii):
+        raise TrialBlocked("The start and finish need a straight section")
     start_evidence = CourseEvidence()
     start_evidence.observe(home, [scan_points(scan) for scan in scans])
     start_registration = Registration(start_evidence.grid())
@@ -529,9 +543,8 @@ def drive_laps(args, benchmark: CourseBenchmark) -> int:
             if calibration is not None:
                 calibration.check_chassis()
                 ahead = front_wall(course["segments"], max_slope=1.15)
-                radius = runner.radii[0 if laps.direction > 0 else 1]
                 if ahead is not None:
-                    slow |= ahead < radius + OUTER_OFFSET_MM - AXLE_TO_LIDAR + 110 + calibration.bands[-1].preview
+                    slow |= ahead < turn_entry_mm(laps.direction, runner.radii) + TURN_BLEND_MM + calibration.bands[-1].preview
                 if slow and calibration.bands[-1].target > 1000:
                     speed_ceiling, slow = 1000, False
                 stop_approach = math.hypot(pose.x - home.x, pose.y - home.y) < calibration.bands[-1].preview + 150

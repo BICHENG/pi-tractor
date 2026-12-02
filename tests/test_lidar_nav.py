@@ -22,7 +22,7 @@ if HAS_VISION_LIBRARIES:
     from course_speed import SpeedBand, SpeedCalibration
     from course_trial import TrialBlocked
     from course_benchmark import CourseBenchmark
-    from lidar_nav import CourseEvidence, NoForwardArc, drive_laps, local_drive, recover_lane, wall_steer
+    from lidar_nav import CourseEvidence, NoForwardArc, drive_laps, local_drive, recover_lane, start_on_straight, wall_steer
     from mapped_course import COUNTS_PER_MM, FORWARD_COAST_MM, FieldRun, check_reverse_sweep
 
 
@@ -51,6 +51,15 @@ class LidarNavigationTest(unittest.TestCase):
 
     def test_three_continuous_laps_stop_once_at_start(self):
         self.check_laps("fixed", ())
+
+    def test_start_line_leaves_room_to_stop_before_the_corner(self):
+        wall = {"mm": 281, "heading_deg": 2.2}
+        straight = {"course": {"right": wall, "segments": [[1900, -250, 1900, 280]]}}
+        corner = {"course": {"right": wall, "segments": [[580, -250, 690, 280]]}}
+        angled = {"course": {"right": {**wall, "heading_deg": 25}, "segments": []}}
+        self.assertTrue(start_on_straight(straight, 1, TURN_RADII))
+        self.assertFalse(start_on_straight(corner, 1, TURN_RADII))
+        self.assertFalse(start_on_straight(angled, 1, TURN_RADII))
 
     def test_rolling_rejoin_finishes_but_repeated_blockage_stops(self):
         self.check_laps("rolling", (60,))

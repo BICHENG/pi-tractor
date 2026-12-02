@@ -1207,6 +1207,7 @@ function updateLidarLapAction(){
   button.disabled = Boolean(lidarLapCommand || stopping || (!active && !lidarLapState?.available));
   const reasons = {
     "The chassis must start stationary":"车辆需要停稳才能起跑",
+    "The start and finish need a straight section":"请把起终点放在直道中段靠边处",
     "Another operator holds the chassis lease":"底盘控制权正在被占用",
     "Another LiDAR run holds the navigation lock":"板端已有一次绕圈",
     "Could not acquire ten complete LiDAR sweeps":"没有收到足够的前向雷达扫圈",

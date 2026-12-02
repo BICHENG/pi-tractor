@@ -79,7 +79,7 @@ public:
 
 private:
     enum class MotorMode { none, rate, pwm };
-    enum class PwmOutput { steer, motor, stop };
+    enum class PwmOutput { steer, motor, coast, stop };
 
     struct DriveApplication {
         long long monotonic_ns = 0;

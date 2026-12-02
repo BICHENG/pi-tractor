@@ -149,6 +149,8 @@ zero_odom
 
 `target_encoder_rate` 是闭环速度目标，单位是 signed `cnt/s`。例如 `800` 表示正向 800 counts/s，`-800` 表示反向 800 counts/s。日常速度驾驶使用这个命令。
 
+停车时发速度目标 `0`、开环 PWM `0` 或 `stop`。DRV8871 在行驶后短刹 900 ms，然后自动待机。重复发 0 沿用首次计时，新运动指令立即接管。目标仍为非零时，PID 可暂时收掉驱动输出并继续跟速。两路电平见[底盘接线说明](chassis-hardware-gpio.md#电机-pwm)。
+
 `steering` 是转向命令，范围 `-1.0..1.0`。`chassisd` 会应用 `steering_gamma` 和 `steering_direction_revert`，再写入内核 `steer -255..255`。舵机机械限位在内核执行。
 
 `zero_odom` 会把当前编码器计数作为新的里程零点，内核 `count` 继续累计。

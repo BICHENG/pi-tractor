@@ -716,7 +716,8 @@ void ChassisDaemon::advance_drive_speed_control_locked(const ChassisConfig& conf
     drive_desired_pwm_ = requested_output;
     drive_saturated_ = desired <= 0.0 || desired >= high ? 1 : 0;
     drive_output_pwm_ = actual_output;
-    write_pwm_locked(PwmOutput::motor, drive_direction_ * drive_output_pwm_);
+    write_pwm_locked(drive_output_pwm_ == 0 ? PwmOutput::coast : PwmOutput::motor,
+                     drive_direction_ * drive_output_pwm_);
 }
 
 CommandStats ChassisDaemon::record_command(long long command_us)
@@ -772,7 +773,7 @@ void ChassisDaemon::set_target_encoder_rate_locked(double target_rate, const Cha
     drive_saturated_ = 0;
     drive_rate_initialized_ = 0;
     drive_control_reason_ = "ok";
-    write_pwm_locked(PwmOutput::motor, first_raw);
+    write_pwm_locked(first_raw == 0 ? PwmOutput::coast : PwmOutput::motor, first_raw);
 }
 
 void ChassisDaemon::disable_speed_control_locked(const std::string& reason)
@@ -864,12 +865,17 @@ double ChassisDaemon::steering_command_value(int steer) const
 void ChassisDaemon::write_pwm_locked(PwmOutput output, int value)
 {
     const char* name = "stop";
+    const char* attribute = "stop";
     if (output == PwmOutput::steer) {
         name = "steer";
-    } else if (output == PwmOutput::motor) {
+        attribute = "steer";
+    } else if (output == PwmOutput::motor || output == PwmOutput::coast) {
         name = "motor";
+        attribute = "motor_pwm";
+        if (output == PwmOutput::coast && std::filesystem::exists(pwm_dir_ / "motor_coast")) {
+            attribute = "motor_coast";
+        }
     }
-    const char* attribute = output == PwmOutput::motor ? "motor_pwm" : name;
     write_text(pwm_dir_ / attribute, std::to_string(value));
     drive_application_ = {monotonic_time_ns(), name};
 }

@@ -1,4 +1,5 @@
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kobject.h>
 #include <linux/ktime.h>
@@ -23,6 +24,7 @@ static int servo_left_limit = -1;
 static int servo_right_limit = -1;
 static int command_timeout_ms = -1;
 static const int check_period_ms = 50;
+static const unsigned int brake_ms = 900;
 
 module_param(motor_forward_channel, int, 0444);
 MODULE_PARM_DESC(motor_forward_channel, "Motor forward PWM channel");
@@ -53,8 +55,11 @@ static struct pwm_device *servo_pwm_dev;
 static struct kobject *pwm_kobj;
 static DEFINE_MUTEX(chassis_lock);
 static struct delayed_work timeout_work;
+static struct delayed_work brake_work;
+static unsigned long brake_until;
 
 static int motor_value;
+static int last_driven_direction;
 static int servo_value_us;
 static int steer_value;
 static int motor_direction;
@@ -156,23 +161,69 @@ static int apply_motor_pwms(u64 forward_duty_ns, bool forward_enabled,
 	return ret ? ret : reverse_ret;
 }
 
+static void clear_motor_command_locked(void)
+{
+	motor_value = 0;
+	motor_direction = 0;
+	motor_duty_ns = 0;
+	motor_enabled = false;
+}
+
+static int motor_coast_locked(void)
+{
+	clear_motor_command_locked();
+	return apply_motor_pwms(0, true, 0, true);
+}
+
+static int motor_standby_locked(void)
+{
+	brake_until = 0;
+	last_driven_direction = 0;
+	return motor_coast_locked();
+}
+
+static void brake_worker(struct work_struct *work)
+{
+	mutex_lock(&chassis_lock);
+	if (brake_until && time_after_eq(jiffies, brake_until)) {
+		if (motor_standby_locked())
+			pr_err_ratelimited("a733_chassis_pwm: failed to release motor brake\n");
+	}
+	mutex_unlock(&chassis_lock);
+}
+
 static int apply_motor_locked(int value)
 {
+	struct pwm_device *driven;
+	struct pwm_device *other;
 	int magnitude;
 	u64 desired_high_ns;
 	int ret;
 
 	value = clamp_motor(value);
 	if (value == 0) {
-		ret = apply_motor_pwms(0, true, 0, true);
-		motor_value = 0;
-		motor_direction = 0;
-		motor_duty_ns = 0;
-		motor_enabled = false;
-		return ret;
+		if (brake_until)
+			return 0;
+		if (!last_driven_direction)
+			return motor_standby_locked();
+
+		/* Raise the driven input first so the bridge enters brake from the same direction. */
+		driven = last_driven_direction > 0 ? motor_forward_pwm_dev : motor_reverse_pwm_dev;
+		other = last_driven_direction > 0 ? motor_reverse_pwm_dev : motor_forward_pwm_dev;
+		ret = apply_pwm(driven, motor_period_ns, motor_period_ns, true);
+		if (!ret)
+			ret = apply_pwm(other, motor_period_ns, motor_period_ns, true);
+		if (ret) {
+			motor_standby_locked();
+			return ret;
+		}
+		clear_motor_command_locked();
+		brake_until = jiffies + msecs_to_jiffies(brake_ms);
+		mod_delayed_work(system_wq, &brake_work, msecs_to_jiffies(brake_ms));
+		return 0;
 	}
 
-	ret = apply_motor_pwms(0, true, 0, true);
+	ret = motor_standby_locked();
 	if (ret)
 		return ret;
 
@@ -183,16 +234,13 @@ static int apply_motor_locked(int value)
 		apply_motor_pwms(motor_duty_ns, true, 0, true) :
 		apply_motor_pwms(0, true, motor_duty_ns, true);
 	if (ret) {
-		apply_motor_pwms(0, true, 0, true);
-		motor_value = 0;
-		motor_direction = 0;
-		motor_duty_ns = 0;
-		motor_enabled = false;
+		motor_standby_locked();
 		return ret;
 	}
 
 	motor_value = value;
 	motor_direction = value > 0 ? 1 : -1;
+	last_driven_direction = motor_direction;
 	motor_enabled = true;
 	return 0;
 }
@@ -284,6 +332,21 @@ static ssize_t motor_pwm_store(struct kobject *kobj, struct kobj_attribute *attr
 	mutex_lock(&chassis_lock);
 	mark_command_locked();
 	ret = apply_motor_locked(value);
+	mutex_unlock(&chassis_lock);
+	return ret ? ret : len;
+}
+
+static ssize_t motor_coast_store(struct kobject *kobj, struct kobj_attribute *attr,
+				 const char *buf, size_t len)
+{
+	int value;
+	int ret;
+
+	if (kstrtoint(buf, 0, &value) || value != 0)
+		return -EINVAL;
+	mutex_lock(&chassis_lock);
+	mark_command_locked();
+	ret = brake_until ? 0 : motor_coast_locked();
 	mutex_unlock(&chassis_lock);
 	return ret ? ret : len;
 }
@@ -421,6 +484,7 @@ static ssize_t snapshot_show(struct kobject *kobj, struct kobj_attribute *attr, 
 }
 
 static struct kobj_attribute motor_pwm_attr = __ATTR_RW(motor_pwm);
+static struct kobj_attribute motor_coast_attr = __ATTR_WO(motor_coast);
 static struct kobj_attribute steer_attr = __ATTR_RW(steer);
 static struct kobj_attribute servo_us_attr = __ATTR_RO(servo_us);
 static struct kobj_attribute stop_attr = __ATTR_WO(stop);
@@ -433,6 +497,7 @@ static struct kobj_attribute snapshot_attr = __ATTR_RO(snapshot);
 
 static struct attribute *pwm_attrs[] = {
 	&motor_pwm_attr.attr,
+	&motor_coast_attr.attr,
 	&steer_attr.attr,
 	&servo_us_attr.attr,
 	&stop_attr.attr,
@@ -493,6 +558,8 @@ static int chassis_pwm_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	INIT_DELAYED_WORK(&timeout_work, timeout_worker);
+	INIT_DELAYED_WORK(&brake_work, brake_worker);
 	last_cmd_ns = ktime_get_ns();
 	ret = apply_safe_locked(false);
 	if (ret)
@@ -508,7 +575,6 @@ static int chassis_pwm_probe(struct platform_device *pdev)
 	if (ret)
 		goto put_kobj;
 
-	INIT_DELAYED_WORK(&timeout_work, timeout_worker);
 	schedule_delayed_work(&timeout_work, msecs_to_jiffies(check_period_ms > 0 ? check_period_ms : 50));
 	platform_set_drvdata(pdev, pwm_kobj);
 	pr_info("a733_chassis_pwm loaded: motor_forward_channel=%d motor_reverse_channel=%d servo_channel=%d timeout_ms=%d\n",
@@ -523,14 +589,17 @@ put_kobj:
 
 static void chassis_pwm_remove(struct platform_device *pdev)
 {
-	cancel_delayed_work_sync(&timeout_work);
-	mutex_lock(&chassis_lock);
-	apply_safe_locked(false);
-	mutex_unlock(&chassis_lock);
 	if (pwm_kobj) {
 		sysfs_remove_group(pwm_kobj, &pwm_attr_group);
 		kobject_put(pwm_kobj);
+		pwm_kobj = NULL;
 	}
+	cancel_delayed_work_sync(&timeout_work);
+	cancel_delayed_work_sync(&brake_work);
+	mutex_lock(&chassis_lock);
+	motor_standby_locked();
+	apply_steer_locked(0);
+	mutex_unlock(&chassis_lock);
 	pr_info("a733_chassis_pwm unloaded\n");
 }
 

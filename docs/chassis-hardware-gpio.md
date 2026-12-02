@@ -40,6 +40,8 @@ Orange Pi 排针接控制信号和地线。舵机、电机驱动和编码器按�
 
 推荐按接线表一次接完。图用于找脚位，表用于确认线名和软件对象。
 
+本项目的电机输出按 DRV8871 的双输入逻辑工作。行驶后发 `0`，两路输入拉高短刹，计时 900 ms 后拉低并由芯片自动待机。反复写 0 沿用同一次短刹的计时。[DRV8871 数据手册 §7.3](https://www.ti.com/lit/ds/symlink/drv8871.pdf#page=8)
+
 ## 配置对应关系
 
 当前接线写在 `config/chassis.ini`。`python tools/opi.py deploy` 会把该文件安装到板端 `/root/config/chassis.ini`，再由 `tools/install_chassis_service.sh` 生成内核模块参数和 PWM overlay。下面只摘和接线、PWM、GPIO 相关的字段。
@@ -169,11 +171,14 @@ AUX 输入由 `chassisd` 采样。按钮值 `0` 表示按下；按下小于 1 �
 
 | `motor_pwm` | PWM1 pin33 | PWM2 pin35 |
 |---:|---|---|
-| `0` | 0% low | 0% low |
+| `0`，行驶后短刹 | 100% high，900 ms 后 low | 100% high，900 ms 后 low |
+| `0`，已待机 | 0% low | 0% low |
 | `> 0` | `abs(value) / 255` | 0% low |
 | `< 0` | 0% low | `abs(value) / 255` |
 
-符号决定哪一路 PWM 工作，绝对值决定占空比。两路不会同时输出高电平。当前驱动使用 Linux PWM 的 `normal` polarity，没有 `255 - raw` 换算。
+非零命令的符号决定哪一路 PWM 工作，绝对值决定占空比。驱动使用 Linux PWM 的 `normal` polarity。
+
+短刹和待机阶段的 `snapshot` 都显示 `motor_pwm=0`。用 `/sys/kernel/debug/pwm` 可查看两路实际占空比。
 
 如果更换电机驱动板后方向相反，优先交换 PWM1/PWM2 接线。需要改 PWM 极性时，按 Linux PWM 机制在 disable 后修改 polarity，再 enable。
 
